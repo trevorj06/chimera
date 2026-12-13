@@ -55,3 +55,51 @@ fn missing_proc_dir_yields_nothing() {
 
     assert!(pids.is_empty());
 }
+
+#[test]
+fn darwin_skips_padding_and_arguments_including_fake_tags() {
+    let mut data = 3_i32.to_ne_bytes().to_vec();
+    data.extend_from_slice(
+        b"/bin/test\0\0\0test\0\0RUNNER_TRACKING_ID=fake\0PATH=/bin\0RUNNER_TRACKING_ID=real\0",
+    );
+    let env = darwin_environment(&data).unwrap();
+    assert!(environ_contains(env, "RUNNER_TRACKING_ID=real"));
+    assert!(!environ_contains(env, "RUNNER_TRACKING_ID=fake"));
+}
+
+#[test]
+fn darwin_rejects_truncated_argument_lists() {
+    let mut data = 2_i32.to_ne_bytes().to_vec();
+    data.extend_from_slice(b"/bin/test\0test\0incomplete");
+    for len in 0..=data.len() {
+        assert!(darwin_environment(&data[..len]).is_none());
+    }
+    assert!(darwin_environment(&(-1_i32).to_ne_bytes()).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_sweeps_only_the_matching_child() {
+    use std::os::unix::process::CommandExt;
+    let job = uuid::Uuid::new_v4().to_string();
+    let child = |id: &str| {
+        let mut command = std::process::Command::new("sleep");
+        command
+            .arg("30")
+            .env(TRACKING_ID_ENV, tracking_id(id))
+            .process_group(0);
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true).spawn().unwrap()
+    };
+    let mut matching = child(&job);
+    let mut other = child(&format!("{job}-other"));
+    kill_orphans(&job).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), matching.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().await.unwrap();
+}

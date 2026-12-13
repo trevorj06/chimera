@@ -4,9 +4,15 @@
 //! and whatever still carries it when the job ends is killed. Overriding the
 //! variable keeps a process alive, the same escape hatch the official runner offers.
 
+#[cfg(any(test, not(target_os = "macos")))]
 use std::path::Path;
 
-use tracing::{info, warn};
+#[cfg(target_os = "macos")]
+mod darwin;
+
+#[cfg(not(target_os = "macos"))]
+use tracing::info;
+use tracing::warn;
 
 pub const TRACKING_ID_ENV: &str = "RUNNER_TRACKING_ID";
 
@@ -15,19 +21,23 @@ pub fn tracking_id(job_id: &str) -> String {
 }
 
 /// Kills every process still tagged with the job's tracking ID.
-/// A no-op where there is no `/proc`, such as macOS.
 pub async fn kill_orphans(job_id: &str) {
     let tracking_id = tracking_id(job_id);
-    let pids =
-        tokio::task::spawn_blocking(move || tracked_pids(Path::new("/proc"), &tracking_id)).await;
-    let pids = match pids {
-        Ok(pids) => pids,
-        Err(e) => {
-            warn!(error = %e, "scanning for orphaned job processes panicked");
-            return;
-        }
-    };
+    if let Err(e) = tokio::task::spawn_blocking(move || sweep(&tracking_id)).await {
+        warn!(error = %e, "scanning for orphaned job processes panicked");
+    }
+}
 
+#[cfg(target_os = "macos")]
+fn sweep(id: &str) {
+    if let Err(e) = darwin::sweep(&format!("{TRACKING_ID_ENV}={id}")) {
+        warn!(error = %e, "could not inspect macOS job processes");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sweep(tracking_id: &str) {
+    let pids = tracked_pids(Path::new("/proc"), tracking_id);
     for &pid in &pids {
         // SAFETY: kill(2) only sends a signal and has no memory-safety requirements.
         let ret = unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -42,6 +52,7 @@ pub async fn kill_orphans(job_id: &str) {
 
 /// PIDs under `proc_dir` whose environment carries `RUNNER_TRACKING_ID=<tracking_id>`.
 /// Processes whose environment can't be read (gone, or another user's) are skipped.
+#[cfg(any(test, not(target_os = "macos")))]
 fn tracked_pids(proc_dir: &Path, tracking_id: &str) -> Vec<libc::pid_t> {
     let Ok(entries) = std::fs::read_dir(proc_dir) else {
         return Vec::new();
@@ -59,7 +70,26 @@ fn tracked_pids(proc_dir: &Path, tracking_id: &str) -> Vec<libc::pid_t> {
         .collect()
 }
 
-/// `/proc/<pid>/environ` is a NUL-separated list of `NAME=value` entries.
+/// Darwin returns argc, a padded executable path, argv, then the environment.
+/// Skip argv even when a command argument looks exactly like a tracking tag.
+#[cfg(any(test, target_os = "macos"))]
+fn darwin_environment(bytes: &[u8]) -> Option<&[u8]> {
+    let (count, rest) = bytes.split_at_checked(4)?;
+    let argc = i32::from_ne_bytes(count.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    let args = &rest[path_end..];
+    let mut cursor = &args[args.iter().position(|&b| b != 0)?..];
+    for _ in 0..argc {
+        let end = cursor.iter().position(|&b| b == 0)?;
+        cursor = &cursor[end + 1..];
+    }
+    Some(cursor)
+}
+
+/// Match complete NUL-delimited environment entries.
 fn environ_contains(environ: &[u8], entry: &str) -> bool {
     environ
         .split(|&byte| byte == 0)
