@@ -33,7 +33,11 @@ jobs:
     if: >-
       !(github.ref == 'refs/heads/main'
         && startsWith(github.event.head_commit.message, 'chore: 🔖 release v'))
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -53,4 +57,5 @@ jobs:
         run: cargo test
 
       - name: Run Docker integration tests
+        if: runner.os == 'Linux'
         run: cargo test -- --ignored
