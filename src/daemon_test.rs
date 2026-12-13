@@ -559,3 +559,20 @@ async fn restart_hands_over_to_the_drain_on_a_stop() {
 
     assert_eq!(join_set.len(), 1);
 }
+
+#[tokio::test]
+async fn once_rejects_multiple_listeners_before_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ChimeraPaths::new(dir.path().to_owned());
+    let config = ChimeraConfig {
+        runners: vec!["first".into(), "second".into()],
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(None);
+    let err = Daemon::new(paths, config)
+        .run_with_mode(rx, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exactly one"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

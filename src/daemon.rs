@@ -346,7 +346,18 @@ impl Daemon {
         Self { paths, config }
     }
 
-    pub async fn run(self, mut signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+    pub async fn run(self, signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+        self.run_with_mode(signals, false).await
+    }
+
+    pub(crate) async fn run_with_mode(
+        self,
+        mut signals: watch::Receiver<Option<Shutdown>>,
+        once: bool,
+    ) -> Result<()> {
+        if once && self.config.runners.len() != 1 {
+            bail!("--once requires exactly one configured runner");
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _pid_lock = PidLock::acquire(&self.paths.pid_file()).context("acquiring PID lock")?;
 
@@ -412,8 +423,13 @@ impl Daemon {
 
             join_set.spawn(
                 async move {
-                    let start = |rx| make_runner().start(rx);
-                    let result = supervise(start, rx, &state_ref, &runner_name).await;
+                    let result = if once {
+                        // Retrying an ambiguous assignment could spend a second reservation.
+                        make_runner().start_once(rx).await
+                    } else {
+                        let start = |rx| make_runner().start(rx);
+                        supervise(start, rx, &state_ref, &runner_name).await
+                    };
                     (runner_name, result)
                 }
                 .instrument(tracing::info_span!("runner", name = %name)),
@@ -450,6 +466,7 @@ impl Daemon {
 
         info!(runners = started, "daemon started");
 
+        let mut outcome = Ok(());
         // Wait for either: all runners exit or shutdown signal
         loop {
             tokio::select! {
@@ -458,6 +475,10 @@ impl Daemon {
                         info!("all runners exited");
                         break;
                     };
+                    if once {
+                        outcome = result.context("single runner task failed").and_then(|(_, r)| r);
+                        break;
+                    }
                     log_runner_exit(result);
                 }
                 _ = signals.changed() => break,
@@ -491,7 +512,7 @@ impl Daemon {
         } else {
             info!("daemon shut down");
         }
-        Ok(())
+        outcome
     }
 }
 
