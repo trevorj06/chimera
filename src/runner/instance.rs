@@ -360,9 +360,6 @@ impl Runner {
                 .await
             {
                 resources.cleanup().await;
-                if let Err(cleanup_err) = workspace.cleanup() {
-                    warn!(error = %cleanup_err, "workspace cleanup failed");
-                }
                 return Err(e.context("setting up Docker resources"));
             }
             Some(resources)
@@ -388,8 +385,9 @@ impl Runner {
         }
         super::orphans::kill_orphans(&manifest.plan.job_id).await;
 
-        if let Err(e) = workspace.cleanup() {
-            warn!(error = %e, "workspace cleanup failed");
+        // Removing a full checkout can take seconds. Keep other runners responsive.
+        if let Err(e) = tokio::task::spawn_blocking(move || drop(workspace)).await {
+            warn!(error = %e, "workspace teardown task failed");
         }
 
         result
