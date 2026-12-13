@@ -92,6 +92,7 @@ impl Runner {
     pub async fn start(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
         info!(runner = %self.name, "starting runner");
 
+        self.paths.check_storage()?;
         let private_key = rsa_params_to_private_key(&self.credentials.rsa_params)
             .context("reconstructing RSA private key")?;
 
@@ -305,6 +306,7 @@ impl Runner {
         cancel: JobCancel,
         repo: &str,
     ) -> Result<()> {
+        self.paths.check_storage()?;
         let workspace = Workspace::create(
             &self.paths.work_dir(),
             &self.paths.tmp_dir(),
@@ -520,6 +522,7 @@ impl Runner {
                 return Ok(None);
             }
 
+            self.paths.check_storage()?;
             let poll_result = tokio::select! {
                 result = broker.poll_message() => result,
                 _ = shutdown_rx.changed() => {
