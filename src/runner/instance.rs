@@ -89,9 +89,18 @@ impl Runner {
         }
     }
 
-    pub async fn start(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+    pub async fn start(self, shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+        self.run_session(shutdown_rx, false).await
+    }
+
+    pub(crate) async fn start_once(self, shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+        self.run_session(shutdown_rx, true).await
+    }
+
+    async fn run_session(self, mut shutdown_rx: watch::Receiver<bool>, once: bool) -> Result<()> {
         info!(runner = %self.name, "starting runner");
 
+        self.paths.check_storage()?;
         let private_key = rsa_params_to_private_key(&self.credentials.rsa_params)
             .context("reconstructing RSA private key")?;
 
@@ -139,8 +148,16 @@ impl Runner {
                         "received job message"
                     );
 
-                    self.handle_job_message(&msg, &broker, &client, token_manager.clone())
+                    let outcome = self
+                        .handle_job_message(&msg, &broker, &client, token_manager.clone())
                         .await;
+                    if once {
+                        self.report_phase(RunnerPhase::Stopping).await;
+                        break outcome;
+                    }
+                    if let Err(e) = outcome {
+                        error!(error = %e, cause = ?e, "job execution failed");
+                    }
                     self.report_phase(RunnerPhase::Idle).await;
 
                     if *shutdown_rx.borrow() {
@@ -160,6 +177,9 @@ impl Runner {
 
         if let Err(e) = broker.disconnect().await {
             error!(error = %e, "failed to delete session");
+            if once && outcome.is_ok() {
+                return Err(e.context("deleting single-job session"));
+            }
         } else {
             info!("session deleted");
         }
@@ -173,14 +193,9 @@ impl Runner {
         broker: &BrokerClient,
         client: &reqwest::Client,
         token_manager: Arc<TokenManager>,
-    ) {
-        let (runner_request_id, run_service_url) = match msg.parse_job_request() {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!(error = %e, "failed to parse job request");
-                return;
-            }
-        };
+    ) -> Result<()> {
+        let (runner_request_id, run_service_url) =
+            msg.parse_job_request().context("parsing job request")?;
 
         debug!(%runner_request_id, %run_service_url, "parsed job request");
 
@@ -206,9 +221,7 @@ impl Runner {
         let _ = poller_handle.await;
         let _ = shutdown_handle.await;
 
-        if let Err(e) = result {
-            error!(error = %e, cause = ?e, "job execution failed");
-        }
+        result
     }
 
     async fn execute_job(
@@ -305,6 +318,7 @@ impl Runner {
         cancel: JobCancel,
         repo: &str,
     ) -> Result<()> {
+        self.paths.check_storage()?;
         let workspace = Workspace::create(
             &self.paths.work_dir(),
             &self.paths.tmp_dir(),
@@ -360,9 +374,6 @@ impl Runner {
                 .await
             {
                 resources.cleanup().await;
-                if let Err(cleanup_err) = workspace.cleanup() {
-                    warn!(error = %cleanup_err, "workspace cleanup failed");
-                }
                 return Err(e.context("setting up Docker resources"));
             }
             Some(resources)
@@ -388,8 +399,9 @@ impl Runner {
         }
         super::orphans::kill_orphans(&manifest.plan.job_id).await;
 
-        if let Err(e) = workspace.cleanup() {
-            warn!(error = %e, "workspace cleanup failed");
+        // Removing a full checkout can take seconds. Keep other runners responsive.
+        if let Err(e) = tokio::task::spawn_blocking(move || drop(workspace)).await {
+            warn!(error = %e, "workspace teardown task failed");
         }
 
         result
@@ -520,6 +532,7 @@ impl Runner {
                 return Ok(None);
             }
 
+            self.paths.check_storage()?;
             let poll_result = tokio::select! {
                 result = broker.poll_message() => result,
                 _ = shutdown_rx.changed() => {

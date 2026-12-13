@@ -48,14 +48,23 @@ chimera start
 
 Jobs with `container:` run inside Docker. Jobs without it run on the host. Services always run as containers on a shared bridge network. Logs stream live to the GitHub UI.
 
-All state and data is stored in `~/.chimera` by default.
+By default all files live under `~/.chimera`. To place large files on a separate
+disk, set `data_root = "/Volumes/Build SSD/chimera"` above the first table in
+`config.toml`. Use an existing absolute directory dedicated to this daemon.
+Workspaces, temporary files, cached actions, tools, Node runtimes and the
+Actions cache move there on the next start. Existing files are not migrated.
+Configuration, registration credentials, PID and status stay under `--root`.
+
+An unavailable data directory prevents startup. Chimera checks the directory's
+device and inode before job setup. Stop the daemon before unmounting a volume
+and restart it after remounting. These checks cannot protect in-flight writes.
 
 ## CLI
 
 ```
 chimera register --url <url> --token <token> --name <name> [--labels a,b] [--root ~/.chimera]
 chimera unregister --name <name> [--root ~/.chimera]
-chimera start [--root ~/.chimera]
+chimera start [--once] [--root ~/.chimera]
 chimera status [--root ~/.chimera]
 ```
 
@@ -64,6 +73,12 @@ chimera status [--root ~/.chimera]
 **unregister** — Remove a runner from GitHub and delete its local credentials.
 
 **start** — Start all registered runners concurrently. 
+
+Pass `chimera start --once` to a supervisor that reserves one job at a time.
+Use a root with exactly one registered runner. The process disconnects after
+the first assignment, including a failed acquisition, without restarting the
+listener. Registration persists. Treat the workflow conclusion reported to
+GitHub as authoritative. The process exit code describes the runner lifecycle.
 
 **status** — Show daemon uptime, per-runner phase (Idle/Running/Stopped), and current job info.
 
@@ -95,6 +110,52 @@ Chimera-only features:
 - Local `actions/cache` server for faster caching and no external dependencies
 - Automatic cleanup of old workspaces, containers and orphaned processes
 - Configurable LRU cache (default 10GB)
+
+## Running as a macOS LaunchAgent
+
+Register a runner first. Use a dedicated, non-admin account and trusted workflows.
+A LaunchAgent runs with that user's permissions during a graphical login session.
+It won't start at boot before login. Stop any foreground daemon using the same root.
+
+From the source checkout, install the example for the default root. Use an absolute
+path to a stable Chimera binary. The agent does not load your shell profile.
+
+```bash
+(
+  set -eu
+  umask 077
+  label=io.github.chimera.runner
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  binary="$(command -v chimera)"
+  case "$binary" in /*) ;; *) exit 1 ;; esac
+  test -x "$binary"
+  test -f "$HOME/.chimera/config.toml"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/chimera"
+  test ! -e "$plist"
+  cp "docs/$label.plist" "$plist"
+  plutil -replace ProgramArguments.0 -string "$binary" "$plist"
+  plutil -replace WorkingDirectory -string "$HOME/.chimera" "$plist"
+  plutil -replace StandardOutPath -string "$HOME/Library/Logs/chimera/stdout.log" "$plist"
+  plutil -replace StandardErrorPath -string "$HOME/Library/Logs/chimera/stderr.log" "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+)
+```
+
+Check the service and runner phases with `launchctl print "gui/$(id -u)/io.github.chimera.runner"`
+and `chimera status`. Run a host job with `uname -m` and, for Apple builds,
+`xcrun --find xcodebuild`. Add any required tool directories to the plist's PATH.
+Keep credentials out of the plist and arrange log rotation. If you increase
+`shutdown_timeout_secs`, set ExitTimeOut above that value plus 60 seconds.
+
+To drain and restart, use `launchctl kill SIGHUP "gui/$(id -u)/io.github.chimera.runner"`.
+KeepAlive restarts the daemon after it exits. To uninstall without removing registration,
+wait for jobs to finish, then run the following commands.
+
+```bash
+launchctl bootout "gui/$(id -u)/io.github.chimera.runner" &&
+  rm "$HOME/Library/LaunchAgents/io.github.chimera.runner.plist"
+```
 
 ## Running as a systemd service
 

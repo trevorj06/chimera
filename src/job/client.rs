@@ -154,7 +154,7 @@ impl JobClient {
 
         let body = serde_json::json!({
             "jobMessageId": runner_request_id,
-            "runnerOS": "Linux",
+            "runnerOS": crate::utils::os_label(),
         });
 
         debug!(url = %url, "acquiring job");

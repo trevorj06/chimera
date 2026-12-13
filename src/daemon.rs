@@ -346,17 +346,34 @@ impl Daemon {
         Self { paths, config }
     }
 
-    pub async fn run(self, mut signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+    pub async fn run(self, signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+        self.run_with_mode(signals, false).await
+    }
+
+    pub(crate) async fn run_with_mode(
+        self,
+        mut signals: watch::Receiver<Option<Shutdown>>,
+        once: bool,
+    ) -> Result<()> {
+        if once && self.config.runners.len() != 1 {
+            bail!("--once requires exactly one configured runner");
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _pid_lock = PidLock::acquire(&self.paths.pid_file()).context("acquiring PID lock")?;
+
+        let paths = if let Some(dir) = &self.config.data_root {
+            self.paths.with_data_root(dir)?
+        } else {
+            self.paths
+        };
 
         // Start cache server if configured
         let cache_config = self.config.cache.clone();
         let cache_manager = Arc::new(
             CacheManager::new(
-                self.paths.cache_entries_dir(),
-                self.paths.cache_data_dir(),
-                self.paths.cache_tmp_dir(),
+                paths.cache_entries_dir(),
+                paths.cache_data_dir(),
+                paths.cache_tmp_dir(),
                 cache_config.max_gb * 1024 * 1024 * 1024,
             )
             .await
@@ -380,7 +397,7 @@ impl Daemon {
         let stop_jobs = CancellationToken::new();
 
         for name in &self.config.runners {
-            let creds = match load_runner_credentials(&self.paths.runners_dir(), name) {
+            let creds = match load_runner_credentials(&paths.runners_dir(), name) {
                 Ok(c) => c,
                 Err(e) => {
                     error!(runner = %name, error = %e, "failed to load credentials, skipping");
@@ -389,7 +406,7 @@ impl Daemon {
                 }
             };
 
-            let paths = self.paths.clone();
+            let paths = paths.clone();
             let state_ref = Arc::clone(&state);
             let runner_name = name.clone();
             let cache_scopes = Arc::clone(&cache_scopes);
@@ -412,8 +429,13 @@ impl Daemon {
 
             join_set.spawn(
                 async move {
-                    let start = |rx| make_runner().start(rx);
-                    let result = supervise(start, rx, &state_ref, &runner_name).await;
+                    let result = if once {
+                        // Retrying an ambiguous assignment could spend a second reservation.
+                        make_runner().start_once(rx).await
+                    } else {
+                        let start = |rx| make_runner().start(rx);
+                        supervise(start, rx, &state_ref, &runner_name).await
+                    };
                     (runner_name, result)
                 }
                 .instrument(tracing::info_span!("runner", name = %name)),
@@ -429,7 +451,7 @@ impl Daemon {
         // Runs until the runners are drained, which can take hours on a restart,
         // so `chimera status` keeps showing which jobs are still being waited on.
         let state_writer = Arc::clone(&state);
-        let state_path = self.paths.state_file();
+        let state_path = paths.state_file();
         let writer_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -442,7 +464,7 @@ impl Daemon {
 
         // Write initial state immediately
         let snapshot = state.snapshot().await;
-        if let Err(e) = write_state_file(&self.paths.state_file(), &snapshot) {
+        if let Err(e) = write_state_file(&paths.state_file(), &snapshot) {
             warn!(error = %e, "failed to write initial state file");
         }
 
@@ -450,6 +472,7 @@ impl Daemon {
 
         info!(runners = started, "daemon started");
 
+        let mut outcome = Ok(());
         // Wait for either: all runners exit or shutdown signal
         loop {
             tokio::select! {
@@ -458,6 +481,10 @@ impl Daemon {
                         info!("all runners exited");
                         break;
                     };
+                    if once {
+                        outcome = result.context("single runner task failed").and_then(|(_, r)| r);
+                        break;
+                    }
                     log_runner_exit(result);
                 }
                 _ = signals.changed() => break,
@@ -484,14 +511,14 @@ impl Daemon {
         let _ = writer_handle.await;
 
         // Clean up state file
-        let _ = std::fs::remove_file(self.paths.state_file());
+        let _ = std::fs::remove_file(paths.state_file());
 
         if *signals.borrow() == Some(Shutdown::Restart) {
             info!("daemon shut down for a restart, the service manager starts it again");
         } else {
             info!("daemon shut down");
         }
-        Ok(())
+        outcome
     }
 }
 
