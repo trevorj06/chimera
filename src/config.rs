@@ -149,6 +149,17 @@ impl ChimeraPaths {
         Ok(())
     }
 
+    /// Lock the directory inode itself. A PID file under the control root
+    /// cannot protect a shared cache from another daemon's startup cleanup.
+    pub(crate) fn lock_data_root(&self) -> Result<std::fs::File> {
+        self.check_storage()?;
+        let dir = std::fs::File::open(self.data_root()).context("opening runner data directory")?;
+        dir.try_lock()
+            .context("locking runner data directory for exclusive use")?;
+        self.check_storage()?;
+        Ok(dir)
+    }
+
     fn data_root(&self) -> &Path {
         self.storage.as_ref().map_or(&self.root, |s| &s.path)
     }

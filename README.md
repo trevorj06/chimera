@@ -55,7 +55,7 @@ Workspaces, temporary files, cached actions, tools, Node runtimes and the
 Actions cache move there on the next start. Existing files are not migrated.
 Configuration, registration credentials, PID and status stay under `--root`.
 
-An unavailable data directory prevents startup. Chimera checks the directory's
+An unavailable or already locked data directory prevents startup. Chimera checks the directory's
 device and inode before job setup. Stop the daemon before unmounting a volume
 and restart it after remounting. These checks cannot protect in-flight writes.
 

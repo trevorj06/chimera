@@ -384,3 +384,20 @@ fn data_root_must_exist_and_retain_its_identity() {
     std::fs::create_dir(&data).unwrap();
     assert!(paths.check_storage().is_err());
 }
+
+#[test]
+fn data_lock_excludes_other_control_roots_and_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    let first = ChimeraPaths::new(data);
+    let second = ChimeraPaths::new(tmp.path().join("other"))
+        .with_data_root(&alias)
+        .unwrap();
+    let lock = first.lock_data_root().unwrap();
+    assert!(second.lock_data_root().is_err());
+    drop(lock);
+    second.lock_data_root().unwrap();
+}

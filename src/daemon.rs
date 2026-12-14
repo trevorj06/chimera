@@ -356,6 +356,8 @@ impl Daemon {
             self.paths
         };
 
+        let _storage_lock = paths.lock_data_root()?;
+
         // Start cache server if configured
         let cache_config = self.config.cache.clone();
         let cache_manager = Arc::new(
