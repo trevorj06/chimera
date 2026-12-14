@@ -94,3 +94,37 @@ fn custom_shell_without_placeholder_is_rejected() {
 fn cmd_is_rejected() {
     assert!(Shell::resolve(Some("cmd"), "bash").is_err());
 }
+
+#[test]
+fn mac_python_fallback_honors_step_path_and_executable_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::create_dir(dir.join("venv")).unwrap();
+    let env = std::collections::HashMap::from([("PATH".into(), ".:venv".into())]);
+    let resolve = |name| {
+        Shell::resolve(Some(name), "bash")
+            .unwrap()
+            .mac_host(&env, dir)
+    };
+    assert!(
+        resolve("python")
+            .unwrap_err()
+            .to_string()
+            .contains("python3")
+    );
+    assert_eq!(
+        resolve("python -u {0}").unwrap().command("s"),
+        ["python", "-u", "s"]
+    );
+    std::fs::write(dir.join("python3"), "").unwrap();
+    std::fs::set_permissions(dir.join("python3"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join("venv/python"), "").unwrap();
+    assert_eq!(resolve("python").unwrap().command("s"), ["python3", "s"]);
+    std::fs::set_permissions(
+        dir.join("venv/python"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(resolve("python").unwrap().command("s"), ["python", "s"]);
+}

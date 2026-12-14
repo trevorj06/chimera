@@ -357,7 +357,6 @@ pub async fn run_host_step(
     let script = super::expression::resolve_template(script_raw, &expr_ctx)?;
 
     let shell = step_shell(step, job_state, "bash")?;
-    let script_file = write_script_file(workspace, &shell, &script)?;
     let timeout = step.timeout();
 
     debug!(
@@ -372,6 +371,9 @@ pub async fn run_host_step(
         None => workspace.workspace_dir().to_path_buf(),
     };
 
+    #[cfg(target_os = "macos")]
+    let shell = shell.mac_host(&env, &working_dir)?;
+    let script_file = write_script_file(workspace, &shell, &script)?;
     let argv = shell.command(&script_file.to_string_lossy());
     let (program, args) = argv.split_first().context("shell command is empty")?;
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
