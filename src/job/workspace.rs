@@ -25,19 +25,9 @@ impl Workspace {
         runner_name: &str,
         repo_full_name: &str,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            !runner_name.is_empty()
-                && !runner_name.contains('/')
-                && !matches!(runner_name, "." | ".."),
-            "invalid workspace runner name"
-        );
         for base in [work_dir, tmp_dir] {
-            let runner = base.join(runner_name);
+            let runner = crate::config::checked_runner_dir(base, runner_name)?;
             std::fs::create_dir_all(&runner)?;
-            anyhow::ensure!(
-                runner.symlink_metadata()?.is_dir(),
-                "expected a real runner directory"
-            );
         }
         // Each lease owns its directories even if a previous job did not exit cleanly.
         let id = uuid::Uuid::new_v4().to_string();
