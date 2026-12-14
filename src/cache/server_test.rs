@@ -520,3 +520,41 @@ fn redact_token_hides_the_job_token_segment() {
     assert_eq!(redact_token("/cache/abc123"), "/cache/***");
     assert_eq!(redact_token("/other/path"), "/other/path");
 }
+
+#[tokio::test]
+async fn patch_validates_the_owner_and_exact_stream_length() {
+    let tmp = TempDir::new().unwrap();
+    let (app, _, scopes) = make_test_app(&tmp).await;
+    let owner = scopes.grant(main_scope());
+    let sibling = scopes.grant(main_scope());
+    let id = reserve_via_http(&app, &prefix_for(&owner), "archive").await;
+    for (grant, range, payload, status) in [
+        (&sibling, "bytes 0-2/*", "abc", StatusCode::NOT_FOUND),
+        (&owner, "bytes 0-2/*", "a", StatusCode::BAD_REQUEST),
+        (&owner, "bytes 0-2/*", "abcd", StatusCode::BAD_REQUEST),
+        (
+            &owner,
+            "bytes 0-268435456/*",
+            "x",
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (&owner, "bytes 0-2/*", "abc", StatusCode::NO_CONTENT),
+    ] {
+        let request = Request::patch(format!(
+            "{}/_apis/artifactcache/caches/{id}",
+            prefix_for(grant)
+        ))
+        .header("content-range", range)
+        .body(Body::from(payload))
+        .unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+    }
+    assert_eq!(
+        commit_via_http(&app, &prefix_for(&sibling), id, 3).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        commit_via_http(&app, &prefix_for(&owner), id, 3).await,
+        StatusCode::NO_CONTENT
+    );
+}

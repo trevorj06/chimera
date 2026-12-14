@@ -4,9 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{
-    DefaultBodyLimit, FromRef, FromRequestParts, Path, Query, RawPathParams, State,
-};
+use axum::extract::{FromRef, FromRequestParts, Path, Query, RawPathParams, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -72,10 +70,6 @@ pub fn job_cache_url(host: &str, port: u16, token: &str) -> String {
 }
 
 pub fn router(manager: SharedManager, scopes: Arc<ScopeRegistry>) -> Router {
-    // @actions/cache uploads chunks up to 128MB (default 32MB).
-    // Axum's default body limit is 2MB, which silently rejects uploads.
-    const UPLOAD_BODY_LIMIT: usize = 256 * 1024 * 1024;
-
     Router::new()
         .route(
             "/cache/{token}/_apis/artifactcache/cache",
@@ -87,7 +81,7 @@ pub fn router(manager: SharedManager, scopes: Arc<ScopeRegistry>) -> Router {
         )
         .route(
             "/cache/{token}/_apis/artifactcache/caches/{id}",
-            patch(handle_upload_chunk).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+            patch(handle_upload_chunk),
         )
         .route(
             "/cache/{token}/_apis/artifactcache/caches/{id}",
@@ -258,17 +252,17 @@ async fn handle_reserve(
 
 async fn handle_upload_chunk(
     State(manager): State<SharedManager>,
-    Authorized { scope, .. }: Authorized,
+    Authorized { scope, token }: Authorized,
     Path((_token, id)): Path<(String, u64)>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
     let content_range = match headers.get("content-range").and_then(|v| v.to_str().ok()) {
         Some(cr) => cr,
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    let (start, _end) = match parse_content_range(content_range) {
+    let (start, end) = match parse_content_range(content_range) {
         Ok(range) => range,
         Err(e) => {
             debug!(error = %e, "invalid Content-Range");
@@ -276,29 +270,40 @@ async fn handle_upload_chunk(
         }
     };
 
-    info!(
-        id,
-        start,
-        bytes = body.len(),
-        content_range,
-        "cache upload chunk"
-    );
-
-    match manager.write_chunk(id, &scope, start, &body).await {
+    let len = end - start + 1;
+    if len > 256 * 1024 * 1024 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if !manager.uploads.owns(id, &token).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match manager
+        .uploads
+        .write_body(id, &scope, start, len, body)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             debug!(error = %e, id, "upload chunk failed");
-            StatusCode::NOT_FOUND.into_response()
+            match e.downcast_ref::<super::error::CacheError>() {
+                Some(super::error::CacheError::UploadLimit) => StatusCode::INSUFFICIENT_STORAGE,
+                Some(super::error::CacheError::UploadNotFound(_)) => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            }
+            .into_response()
         }
     }
 }
 
 async fn handle_commit(
     State(manager): State<SharedManager>,
-    Authorized { scope, .. }: Authorized,
+    Authorized { scope, token }: Authorized,
     Path((_token, id)): Path<(String, u64)>,
     axum::Json(body): axum::Json<CommitBody>,
 ) -> Response {
+    if !manager.uploads.owns(id, &token).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     info!(id, size = body.size, "cache commit");
 
     match manager.commit_upload(id, &scope, body.size).await {
