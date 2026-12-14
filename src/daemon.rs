@@ -251,6 +251,37 @@ type RunnerExit = (String, Result<()>);
 /// report its conclusion to GitHub and clean up its containers.
 const JOB_WRAP_UP: Duration = Duration::from_secs(30);
 
+/// Preserve the worker result even if a stop or restart wins the main select.
+async fn drain_once(
+    tasks: &mut JoinSet<RunnerExit>,
+    signals: &mut watch::Receiver<Option<Shutdown>>,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let join = async {
+        tasks
+            .join_next()
+            .await
+            .context("single runner missing")?
+            .context("single runner task failed")?
+            .1
+    };
+    tokio::pin!(join);
+    while *signals.borrow() == Some(Shutdown::Restart) {
+        tokio::select! {
+            result = &mut join => return result,
+            changed = signals.changed() => if changed.is_err() { break; }
+        }
+    }
+    if let Ok(result) = tokio::time::timeout(timeout, &mut join).await {
+        return result;
+    }
+    stop.cancel();
+    tokio::time::timeout(SHUTDOWN_CANCEL_GRACE + JOB_WRAP_UP, join)
+        .await
+        .context("single runner failed to drain")?
+}
+
 /// Wait for the runners to finish their jobs. Past `timeout` their jobs are
 /// cancelled, so GitHub sees them end and their containers are removed; only
 /// runners that still hang after that are aborted.
@@ -486,19 +517,32 @@ impl Daemon {
         }
 
         let _ = shutdown_tx.send(true);
-        if *signals.borrow() == Some(Shutdown::Restart) {
-            info!("restart requested, waiting for running jobs to finish");
-            wait_for_restart(&mut join_set, &mut signals).await;
+        if once {
+            if !join_set.is_empty() {
+                outcome = drain_once(
+                    &mut join_set,
+                    &mut signals,
+                    Duration::from_secs(shutdown_timeout),
+                    &stop_jobs,
+                )
+                .await;
+                join_set.abort_all();
+            }
+        } else {
+            if *signals.borrow() == Some(Shutdown::Restart) {
+                info!("restart requested, waiting for running jobs to finish");
+                wait_for_restart(&mut join_set, &mut signals).await;
+            }
+            if !join_set.is_empty() {
+                info!("shutdown requested, waiting for runners to finish");
+            }
+            drain_runners(
+                &mut join_set,
+                Duration::from_secs(shutdown_timeout),
+                &stop_jobs,
+            )
+            .await;
         }
-        if !join_set.is_empty() {
-            info!("shutdown requested, waiting for runners to finish");
-        }
-        drain_runners(
-            &mut join_set,
-            Duration::from_secs(shutdown_timeout),
-            &stop_jobs,
-        )
-        .await;
 
         // Stop state writer
         writer_handle.abort();
