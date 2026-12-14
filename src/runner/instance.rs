@@ -371,22 +371,29 @@ impl Runner {
         };
 
         // Run the job body — cleanup is guaranteed to run regardless of outcome
-        let result = self
-            .run_job_body(
-                manifest,
-                job_client,
-                client,
-                cancel,
-                &workspace,
-                &node_runtimes,
-                &mut docker_resources,
-            )
-            .await;
+        let body = self.run_job_body(
+            manifest,
+            job_client,
+            client,
+            cancel,
+            &workspace,
+            &node_runtimes,
+            &mut docker_resources,
+        );
+        #[cfg(target_os = "macos")]
+        let (result, survivors) = super::orphans::track_job(&manifest.plan.job_id, body).await;
+        #[cfg(not(target_os = "macos"))]
+        let result = body.await;
 
         if let Some(ref mut resources) = docker_resources {
             resources.cleanup().await;
         }
-        super::orphans::kill_orphans(&manifest.plan.job_id).await;
+        super::orphans::kill_orphans(
+            &manifest.plan.job_id,
+            #[cfg(target_os = "macos")]
+            survivors,
+        )
+        .await;
 
         if let Err(e) = workspace.cleanup() {
             warn!(error = %e, "workspace cleanup failed");

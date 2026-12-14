@@ -498,6 +498,8 @@ pub async fn run_process(
         .spawn()
         .with_context(|| format!("spawning {program}"))?;
 
+    #[cfg(target_os = "macos")]
+    let group = crate::runner::orphans::step_group(child.id(), env);
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
@@ -514,6 +516,10 @@ pub async fn run_process(
 
     let timed_wait = async {
         let status = child.wait().await.context("waiting for child process")?;
+        #[cfg(target_os = "macos")]
+        if let Some(group) = group {
+            crate::runner::orphans::remember_survivors(group);
+        }
         drain_output(stdout_task, stderr_task).await?;
         Ok::<_, anyhow::Error>(status)
     };
