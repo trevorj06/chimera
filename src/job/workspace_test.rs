@@ -154,3 +154,27 @@ fn failed_initialization_reclaims_both_job_directories() {
     }
     assert!(tools.is_file());
 }
+
+#[test]
+fn reject_ambiguous_or_redirected_runner_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let work = base.join("work");
+    let other = base.join("other");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, work.join("redirect")).unwrap();
+    for name in ["", ".", "..", "one/two", "/absolute", "redirect"] {
+        assert!(
+            Workspace::create(
+                &work,
+                &base.join("tmp"),
+                &base.join("tools"),
+                name,
+                "org/project"
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+}
