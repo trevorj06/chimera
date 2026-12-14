@@ -1,3 +1,13 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::RwLock;
+
+use super::error::CacheError;
+use super::scope::CacheScope;
+
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap};
@@ -19,6 +29,9 @@ struct Progress {
     covered: u64,
     extent: u64,
     closed: bool,
+    // Retain Tokio's handle during cancellation. The next seek waits for
+    // any in-flight blocking write before a retry can overwrite that range.
+    writer: Option<tokio::fs::File>,
 }
 
 struct PendingFile {
@@ -38,16 +51,6 @@ impl Drop for PendingFile {
     }
 }
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use anyhow::{Context, Result};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::RwLock;
-
-use super::error::CacheError;
-use super::scope::CacheScope;
-
 struct UploadSession {
     key: String,
     version: String,
@@ -57,6 +60,7 @@ struct UploadSession {
     token: String,
     file: PendingFile,
     progress: Mutex<Progress>,
+    cancelled: tokio_util::sync::CancellationToken,
 }
 
 impl UploadSession {
@@ -124,6 +128,7 @@ impl UploadTracker {
                 keep: false.into(),
             },
             progress: Mutex::default(),
+            cancelled: Default::default(),
         };
 
         let mut sessions = self.sessions.write().await;
@@ -187,7 +192,10 @@ impl UploadTracker {
                 anyhow::ensure!(*prev_end <= offset, "overlapping cache chunks");
             }
         }
-        let _permit = self.streams.acquire().await?;
+        let _permit = tokio::select! {
+            _ = session.cancelled.cancelled() => anyhow::bail!("upload abandoned"),
+            permit = self.streams.acquire() => permit?,
+        };
         let growth = end.saturating_sub(state.extent);
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -203,15 +211,25 @@ impl UploadTracker {
             state.ranges.remove(&offset);
             state.covered -= len;
         }
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&session.file.path)
-            .await?;
+        if state.writer.is_none() {
+            state.writer = Some(
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&session.file.path)
+                    .await?,
+            );
+        }
+        let file = state.writer.as_mut().context("missing upload file")?;
         file.seek(std::io::SeekFrom::Start(offset)).await?;
         let mut writer = BufWriter::with_capacity(BUFFER_SIZE, file);
         let mut stream = body.into_data_stream();
         let mut remaining = len;
-        while let Some(frame) = tokio::time::timeout(READ_TIMEOUT, stream.next()).await? {
+        loop {
+            let next = tokio::select! {
+                _ = session.cancelled.cancelled() => anyhow::bail!("upload abandoned"),
+                next = tokio::time::timeout(READ_TIMEOUT,stream.next()) => next?,
+            };
+            let Some(frame) = next else { break };
             let frame = frame?;
             remaining = remaining
                 .checked_sub(frame.len() as u64)
@@ -222,6 +240,8 @@ impl UploadTracker {
         }
         anyhow::ensure!(remaining == 0, "truncated cache chunk");
         writer.flush().await?;
+        // Do not keep file descriptors open between successful PATCHes.
+        state.writer = None;
         state.ranges.insert(offset, end);
         state.covered += len;
         Ok(())
@@ -293,6 +313,9 @@ impl UploadTracker {
             .collect();
         let removed: Vec<_> = ids.iter().filter_map(|id| sessions.remove(id)).collect();
         drop(sessions);
+        for session in &removed {
+            session.cancelled.cancel();
+        }
         removed.len()
     }
 

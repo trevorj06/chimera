@@ -326,3 +326,58 @@ async fn cancellation_releases_writer_and_abandonment_returns_quota() {
     tracker.write_chunk(next, &scope, 0, b"good").await.unwrap();
     tracker.commit(next, &scope, 4).await.unwrap();
 }
+
+#[tokio::test]
+async fn abandoned_stream_releases_its_slot_without_another_frame() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "old").await;
+    let body = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
+    let write = tracker.write_body(id, &scope, 0, 5, body);
+    tokio::pin!(write);
+    assert!(futures::poll!(&mut write).is_pending());
+    assert_eq!(tracker.discard_abandoned(|_| false).await, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(tracker.streams.available_permits(), ACTIVE_STREAMS);
+}
+
+#[tokio::test]
+async fn cancelled_retry_requires_a_complete_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "active").await;
+    let len = BUFFER_SIZE * 2;
+    tracker
+        .write_chunk(id, &scope, 0, &vec![1; len])
+        .await
+        .unwrap();
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = futures::stream::once(async {
+            Ok::<_, std::io::Error>(Bytes::from(vec![2; BUFFER_SIZE]))
+        })
+        .chain(futures::stream::once(async move {
+            tx.send(()).unwrap();
+            std::future::pending().await
+        }));
+        let write = tracker.write_body(id, &scope, 0, len as u64, Body::from_stream(stream));
+        tokio::select! {
+            _ = write => panic!("unexpected completion"),
+            _ = rx => {}
+        }
+    }
+    let replacement = vec![3; len];
+    tracker
+        .write_chunk(id, &scope, 0, &replacement)
+        .await
+        .unwrap();
+    let result = tracker.commit(id, &scope, len as u64).await.unwrap();
+    assert_eq!(std::fs::read(result.4).unwrap(), replacement);
+}
