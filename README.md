@@ -116,14 +116,18 @@ path to a stable Chimera binary. The agent does not load your shell profile.
   test -x "$binary"
   test -f "$HOME/.chimera/config.toml"
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/chimera"
-  test ! -e "$plist"
-  cp "docs/$label.plist" "$plist"
+  target="$plist"
+  plist="$(mktemp "$HOME/Library/LaunchAgents/.$label.XXXXXX")"
+  trap 'rm -f "$plist"' EXIT
+  cat "docs/$label.plist" > "$plist"
   plutil -replace ProgramArguments.0 -string "$binary" "$plist"
   plutil -replace WorkingDirectory -string "$HOME/.chimera" "$plist"
   plutil -replace StandardOutPath -string "$HOME/Library/Logs/chimera/stdout.log" "$plist"
   plutil -replace StandardErrorPath -string "$HOME/Library/Logs/chimera/stderr.log" "$plist"
   plutil -lint "$plist"
-  launchctl bootstrap "gui/$(id -u)" "$plist"
+  # Publish only a complete file, without replacing an installed agent.
+  ln "$plist" "$target"
+  launchctl bootstrap "gui/$(id -u)" "$target"
 )
 ```
 
