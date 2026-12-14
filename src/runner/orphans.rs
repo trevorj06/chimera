@@ -86,7 +86,13 @@ fn darwin_environment(bytes: &[u8]) -> Option<&[u8]> {
         let end = cursor.iter().position(|&b| b == 0)?;
         cursor = &cursor[end + 1..];
     }
-    Some(cursor)
+    // Do not treat a truncated final value as a complete tag or inspect
+    // extra strings after the environment terminator.
+    let end = cursor
+        .windows(2)
+        .position(|w| w == [0, 0])
+        .or_else(|| cursor.iter().rposition(|&b| b == 0))?;
+    Some(&cursor[..=end])
 }
 
 /// Match complete NUL-delimited environment entries.

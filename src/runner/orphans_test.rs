@@ -103,3 +103,19 @@ async fn macos_sweeps_only_the_matching_child() {
     assert!(other.try_wait().unwrap().is_none());
     other.kill().await.unwrap();
 }
+
+#[test]
+fn darwin_skips_truncated_tags_and_trailing_metadata() {
+    for tail in [
+        b"OTHER=1\0RUNNER_TRACKING_ID=id".as_slice(),
+        b"OTHER=1\0\0RUNNER_TRACKING_ID=id\0",
+    ] {
+        let mut args = 1_i32.to_ne_bytes().to_vec();
+        args.extend_from_slice(b"/bin/test\0test\0");
+        args.extend_from_slice(tail);
+        assert!(!environ_contains(
+            darwin_environment(&args).unwrap(),
+            "RUNNER_TRACKING_ID=id"
+        ));
+    }
+}
