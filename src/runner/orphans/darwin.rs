@@ -78,11 +78,64 @@ pub(crate) fn remember_survivors(group: u32) {
     let _ = JOB.try_with(|(_, ledger)| ledger.borrow_mut().extend(identities));
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Verdict {
+    Tracked,
+    Untracked,
+    /// The kernel refused the arguments, as it does with EIO while a freshly
+    /// forked child is still inside exec. Ask again before giving up.
+    Unreadable,
+}
+
+fn classify(identity: Identity, marker: &str, args: &mut [u8], survivors: &Survivors) -> Verdict {
+    match arguments(identity.pid, args) {
+        Some(raw) if darwin_matches(raw, marker, survivors.contains(&identity)) => Verdict::Tracked,
+        Some(_) => Verdict::Untracked,
+        None => Verdict::Unreadable,
+    }
+}
+
 fn matches_job(identity: Identity, marker: &str, args: &mut [u8], survivors: &Survivors) -> bool {
-    let Some(raw) = arguments(identity.pid, args) else {
-        return false;
-    };
-    darwin_matches(raw, marker, survivors.contains(&identity))
+    classify(identity, marker, args, survivors) == Verdict::Tracked
+}
+
+/// Owned processes carrying the job's tag. Unreadable candidates are retried
+/// together, sharing one short pause per round, so a background child caught
+/// mid-exec when its shell exits is not skipped.
+fn tracked_processes(
+    marker: &str,
+    args: &mut [u8],
+    survivors: &Survivors,
+) -> io::Result<Vec<Identity>> {
+    const RETRY_ROUNDS: usize = 5;
+    const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+    let mut tracked = Vec::new();
+    let mut unreadable: Vec<Identity> = processes()?
+        .into_iter()
+        .filter(|&pid| pid > 1 && pid != std::process::id() as pid_t)
+        .filter_map(owned_process)
+        .collect();
+    for round in 0..=RETRY_ROUNDS {
+        if round > 0 {
+            if unreadable.is_empty() {
+                break;
+            }
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        let candidates = std::mem::take(&mut unreadable);
+        for identity in candidates {
+            match classify(identity, marker, args, survivors) {
+                Verdict::Tracked => tracked.push(identity),
+                Verdict::Untracked => {}
+                Verdict::Unreadable if owned_process(identity.pid) == Some(identity) => {
+                    unreadable.push(identity)
+                }
+                Verdict::Unreadable => {}
+            }
+        }
+    }
+    Ok(tracked)
 }
 
 pub(super) fn sweep(marker: &str, survivors: Survivors) -> io::Result<()> {
@@ -93,21 +146,13 @@ pub(super) fn sweep(marker: &str, survivors: Survivors) -> io::Result<()> {
     }
     let mut args = vec![0u8; capacity as usize];
     let mut pending = Vec::new();
-    for pid in processes()? {
-        if pid <= 1 || pid == std::process::id() as pid_t {
-            continue;
-        }
-        let Some(identity) = owned_process(pid) else {
-            continue;
-        };
+    for identity in tracked_processes(marker, &mut args, &survivors)? {
         // A candidate can exit while its arguments are being read. Check ownership
         // and birth time again immediately before signalling the individual PID.
-        if !matches_job(identity, marker, &mut args, &survivors)
-            || owned_process(pid) != Some(identity)
-        {
+        if owned_process(identity.pid) != Some(identity) {
             continue;
         }
-        if signal(pid, libc::SIGTERM) {
+        if signal(identity.pid, libc::SIGTERM) {
             pending.push(identity);
         }
     }
