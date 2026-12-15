@@ -17,7 +17,8 @@ fn exec_markers_are_unique_env_entries() {
     assert_ne!(first, second);
 }
 
-/// The kill command scans `/proc`, so it can be checked against host processes.
+/// The kill command scans `/proc`, so it can be checked against Linux host processes.
+#[cfg(target_os = "linux")]
 #[test]
 fn kill_command_kills_only_marked_processes() {
     use std::os::unix::process::ExitStatusExt;
