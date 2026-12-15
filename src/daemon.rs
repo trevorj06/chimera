@@ -251,6 +251,37 @@ type RunnerExit = (String, Result<()>);
 /// report its conclusion to GitHub and clean up its containers.
 const JOB_WRAP_UP: Duration = Duration::from_secs(30);
 
+/// Preserve the worker result even if a stop or restart wins the main select.
+async fn drain_once(
+    tasks: &mut JoinSet<RunnerExit>,
+    signals: &mut watch::Receiver<Option<Shutdown>>,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let join = async {
+        tasks
+            .join_next()
+            .await
+            .context("single runner missing")?
+            .context("single runner task failed")?
+            .1
+    };
+    tokio::pin!(join);
+    while *signals.borrow() == Some(Shutdown::Restart) {
+        tokio::select! {
+            result = &mut join => return result,
+            changed = signals.changed() => if changed.is_err() { break; }
+        }
+    }
+    if let Ok(result) = tokio::time::timeout(timeout, &mut join).await {
+        return result;
+    }
+    stop.cancel();
+    tokio::time::timeout(SHUTDOWN_CANCEL_GRACE + JOB_WRAP_UP, join)
+        .await
+        .context("single runner failed to drain")?
+}
+
 /// Wait for the runners to finish their jobs. Past `timeout` their jobs are
 /// cancelled, so GitHub sees them end and their containers are removed; only
 /// runners that still hang after that are aborted.
@@ -346,7 +377,18 @@ impl Daemon {
         Self { paths, config }
     }
 
-    pub async fn run(self, mut signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+    pub async fn run(self, signals: watch::Receiver<Option<Shutdown>>) -> Result<()> {
+        self.run_with_mode(signals, false).await
+    }
+
+    pub(crate) async fn run_with_mode(
+        self,
+        mut signals: watch::Receiver<Option<Shutdown>>,
+        once: bool,
+    ) -> Result<()> {
+        if once && self.config.runners.len() != 1 {
+            bail!("--once requires exactly one configured runner");
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _pid_lock = PidLock::acquire(&self.paths.pid_file()).context("acquiring PID lock")?;
 
@@ -420,8 +462,13 @@ impl Daemon {
 
             join_set.spawn(
                 async move {
-                    let start = |rx| make_runner().start(rx);
-                    let result = supervise(start, rx, &state_ref, &runner_name).await;
+                    let result = if once {
+                        // Retrying an ambiguous assignment could spend a second reservation.
+                        make_runner().start_once(rx).await
+                    } else {
+                        let start = |rx| make_runner().start(rx);
+                        supervise(start, rx, &state_ref, &runner_name).await
+                    };
                     (runner_name, result)
                 }
                 .instrument(tracing::info_span!("runner", name = %name)),
@@ -458,6 +505,7 @@ impl Daemon {
 
         info!(runners = started, "daemon started");
 
+        let mut outcome = Ok(());
         // Wait for either: all runners exit or shutdown signal
         loop {
             tokio::select! {
@@ -466,6 +514,10 @@ impl Daemon {
                         info!("all runners exited");
                         break;
                     };
+                    if once {
+                        outcome = result.context("single runner task failed").and_then(|(_, r)| r);
+                        break;
+                    }
                     log_runner_exit(result);
                 }
                 _ = signals.changed() => break,
@@ -473,19 +525,32 @@ impl Daemon {
         }
 
         let _ = shutdown_tx.send(true);
-        if *signals.borrow() == Some(Shutdown::Restart) {
-            info!("restart requested, waiting for running jobs to finish");
-            wait_for_restart(&mut join_set, &mut signals).await;
+        if once {
+            if !join_set.is_empty() {
+                outcome = drain_once(
+                    &mut join_set,
+                    &mut signals,
+                    Duration::from_secs(shutdown_timeout),
+                    &stop_jobs,
+                )
+                .await;
+                join_set.abort_all();
+            }
+        } else {
+            if *signals.borrow() == Some(Shutdown::Restart) {
+                info!("restart requested, waiting for running jobs to finish");
+                wait_for_restart(&mut join_set, &mut signals).await;
+            }
+            if !join_set.is_empty() {
+                info!("shutdown requested, waiting for runners to finish");
+            }
+            drain_runners(
+                &mut join_set,
+                Duration::from_secs(shutdown_timeout),
+                &stop_jobs,
+            )
+            .await;
         }
-        if !join_set.is_empty() {
-            info!("shutdown requested, waiting for runners to finish");
-        }
-        drain_runners(
-            &mut join_set,
-            Duration::from_secs(shutdown_timeout),
-            &stop_jobs,
-        )
-        .await;
 
         // Stop state writer
         writer_handle.abort();
@@ -499,7 +564,7 @@ impl Daemon {
         } else {
             info!("daemon shut down");
         }
-        Ok(())
+        outcome
     }
 }
 

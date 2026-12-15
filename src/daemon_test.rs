@@ -559,3 +559,38 @@ async fn restart_hands_over_to_the_drain_on_a_stop() {
 
     assert_eq!(join_set.len(), 1);
 }
+
+#[tokio::test]
+async fn once_rejects_multiple_listeners_before_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ChimeraPaths::new(dir.path().to_owned());
+    let config = ChimeraConfig {
+        runners: vec!["first".into(), "second".into()],
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(None);
+    let err = Daemon::new(paths, config)
+        .run_with_mode(rx, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exactly one"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn single_job_drain_preserves_worker_failure() {
+    for signal in [Shutdown::Stop, Shutdown::Restart] {
+        let (_tx, mut rx) = watch::channel(Some(signal));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { ("one".into(), Err(anyhow::anyhow!("disconnect failed"))) });
+        let error = drain_once(
+            &mut tasks,
+            &mut rx,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "disconnect failed");
+    }
+}

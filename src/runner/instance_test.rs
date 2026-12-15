@@ -485,6 +485,15 @@ fn cache_scope_requires_repository() {
 
 #[tokio::test]
 async fn shutdown_during_a_job_lets_it_finish_then_deletes_the_session() {
+    check_one_assignment(false).await;
+}
+
+#[tokio::test]
+async fn once_disconnects_after_failed_acquisition_without_retrying() {
+    check_one_assignment(true).await;
+}
+
+async fn check_one_assignment(once: bool) {
     let (mock_server, _tm, shutdown_tx) = setup().await;
     let uri = mock_server.uri();
     let acquire_delay = Duration::from_secs(2);
@@ -531,17 +540,33 @@ async fn shutdown_during_a_job_lets_it_finish_then_deletes_the_session() {
     runner.credentials.oauth.authorization_url = format!("{uri}/oauth2/token");
     runner.credentials.info.server_url_v2 = uri.clone();
     runner.credentials.rsa_params = crate::config::private_key_to_rsa_params(&private_key).unwrap();
-    let runner_task = tokio::spawn(runner.start(shutdown_tx.subscribe()));
+    let rx = shutdown_tx.subscribe();
+    let runner_task = if once {
+        tokio::spawn(runner.start_once(rx))
+    } else {
+        tokio::spawn(runner.start(rx))
+    };
 
     wait_for_request(&mock_server, "/acquirejob").await;
     let shutdown_at = tokio::time::Instant::now();
-    shutdown_tx.send(true).unwrap();
+    if !once {
+        shutdown_tx.send(true).unwrap();
+    }
     let result = tokio::time::timeout(Duration::from_secs(10), runner_task)
         .await
         .expect("runner should exit after its job")
         .unwrap();
 
-    assert!(result.is_ok(), "runner failed: {result:?}");
+    if once {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("acquiring job manifest")
+        );
+    } else {
+        assert!(result.is_ok(), "runner failed: {result:?}");
+    }
     assert!(
         shutdown_at.elapsed() >= acquire_delay / 2,
         "runner exited without waiting for its job"

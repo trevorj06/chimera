@@ -64,7 +64,7 @@ and restart it after remounting. These checks cannot protect in-flight writes.
 ```
 chimera register --url <url> --token <token> --name <name> [--labels a,b] [--root ~/.chimera]
 chimera unregister --name <name> [--root ~/.chimera]
-chimera start [--root ~/.chimera]
+chimera start [--once] [--root ~/.chimera]
 chimera status [--root ~/.chimera]
 ```
 
@@ -73,6 +73,12 @@ chimera status [--root ~/.chimera]
 **unregister** — Remove a runner from GitHub and delete its local credentials.
 
 **start** — Start all registered runners concurrently. 
+
+Pass `chimera start --once` to a supervisor that reserves one job at a time.
+Use a root with exactly one registered runner. The process disconnects after
+the first assignment, including a failed acquisition, without restarting the
+listener. Registration persists. Treat the workflow conclusion reported to
+GitHub as authoritative. The process exit code describes the runner lifecycle.
 
 **status** — Show daemon uptime, per-runner phase (Idle/Running/Stopped), and current job info.
 

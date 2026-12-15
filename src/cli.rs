@@ -58,6 +58,10 @@ pub enum Command {
 
     /// Start the runner daemon
     Start {
+        /// Accept at most one job and disconnect. Requires one configured runner.
+        #[arg(long)]
+        once: bool,
+
         /// Chimera root directory
         #[arg(long, default_value_os_t = default_root())]
         root: PathBuf,
@@ -89,25 +93,25 @@ pub async fn run(cli: Cli) -> Result<()> {
             crate::github::registration::unregister(&name, &root).await
         }
 
-        Command::Start { root } => {
+        Command::Start { root, once } => {
             let paths = ChimeraPaths::new(root);
             let config = load_config(&paths.config_file()).context("loading config")?;
             init_tracing(&config.daemon);
-            run_start(paths, config).await
+            run_start(paths, config, once).await
         }
 
         Command::Status { root } => run_status(root),
     }
 }
 
-async fn run_start(paths: ChimeraPaths, config: ChimeraConfig) -> Result<()> {
+async fn run_start(paths: ChimeraPaths, config: ChimeraConfig, once: bool) -> Result<()> {
     if config.runners.is_empty() {
         bail!("no runners registered. Use 'chimera register' first.");
     }
 
     let signals = listen_for_signals()?;
     let daemon = Daemon::new(paths, config);
-    daemon.run(signals).await
+    daemon.run_with_mode(signals, once).await
 }
 
 /// SIGINT and SIGTERM stop the daemon; SIGHUP restarts it once running jobs finish.
