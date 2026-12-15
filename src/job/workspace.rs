@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 pub struct Workspace {
+    job_root: PathBuf,
     workspace_dir: PathBuf,
     runner_temp: PathBuf,
     tool_cache: PathBuf,
@@ -24,13 +25,23 @@ impl Workspace {
         runner_name: &str,
         repo_full_name: &str,
     ) -> Result<Self> {
-        // Layout: work/{runner}/{repo}/{repo}/ (doubled repo matches GitHub convention)
+        for base in [work_dir, tmp_dir] {
+            let runner = crate::config::checked_runner_dir(base, runner_name)?;
+            std::fs::create_dir_all(&runner)?;
+        }
+        // Each lease owns its directories even if a previous job did not exit cleanly.
+        let id = uuid::Uuid::new_v4().to_string();
+        let job_root = work_dir.join(runner_name).join(&id);
+        let runner_temp = tmp_dir.join(runner_name).join(&id);
         let repo_short = repo_full_name
             .split('/')
             .next_back()
             .unwrap_or(repo_full_name);
-        let workspace_dir = work_dir.join(runner_name).join(repo_short).join(repo_short);
-        let runner_temp = tmp_dir.join(runner_name);
+        anyhow::ensure!(
+            !repo_short.is_empty() && repo_short != "." && repo_short != "..",
+            "invalid repository name"
+        );
+        let workspace_dir = job_root.join(repo_short).join(repo_short);
         let tool_cache = tool_cache_dir.to_path_buf();
 
         // Files live one level above workspace
@@ -42,30 +53,8 @@ impl Workspace {
         let step_summary_file = parent.join("_step_summary");
         let event_file = parent.join("_event.json");
 
-        std::fs::create_dir_all(&workspace_dir)
-            .with_context(|| format!("creating workspace dir {}", workspace_dir.display()))?;
-        std::fs::create_dir_all(&runner_temp)
-            .with_context(|| format!("creating runner temp dir {}", runner_temp.display()))?;
-        std::fs::create_dir_all(&tool_cache)
-            .with_context(|| format!("creating tool cache dir {}", tool_cache.display()))?;
-
-        // Create empty env/path/output/state/summary files
-        std::fs::write(&env_file, "")
-            .with_context(|| format!("creating env file {}", env_file.display()))?;
-        std::fs::write(&path_file, "")
-            .with_context(|| format!("creating path file {}", path_file.display()))?;
-        std::fs::write(&output_file, "")
-            .with_context(|| format!("creating output file {}", output_file.display()))?;
-        std::fs::write(&state_file, "")
-            .with_context(|| format!("creating state file {}", state_file.display()))?;
-        std::fs::write(&step_summary_file, "").with_context(|| {
-            format!("creating step summary file {}", step_summary_file.display())
-        })?;
-        // Event file starts as empty JSON object — overwritten by write_event_file()
-        std::fs::write(&event_file, "{}")
-            .with_context(|| format!("creating event file {}", event_file.display()))?;
-
-        Ok(Self {
+        let ws = Self {
+            job_root,
             workspace_dir,
             runner_temp,
             tool_cache,
@@ -75,7 +64,39 @@ impl Workspace {
             state_file,
             step_summary_file,
             event_file,
-        })
+        };
+        ws.initialize()?;
+        Ok(ws)
+    }
+
+    fn initialize(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.workspace_dir)
+            .with_context(|| format!("creating workspace dir {}", self.workspace_dir.display()))?;
+        std::fs::create_dir_all(&self.runner_temp)
+            .with_context(|| format!("creating runner temp dir {}", self.runner_temp.display()))?;
+        std::fs::create_dir_all(&self.tool_cache)
+            .with_context(|| format!("creating tool cache dir {}", self.tool_cache.display()))?;
+
+        // Create empty env/path/output/state/summary files
+        std::fs::write(&self.env_file, "")
+            .with_context(|| format!("creating env file {}", self.env_file.display()))?;
+        std::fs::write(&self.path_file, "")
+            .with_context(|| format!("creating path file {}", self.path_file.display()))?;
+        std::fs::write(&self.output_file, "")
+            .with_context(|| format!("creating output file {}", self.output_file.display()))?;
+        std::fs::write(&self.state_file, "")
+            .with_context(|| format!("creating state file {}", self.state_file.display()))?;
+        std::fs::write(&self.step_summary_file, "").with_context(|| {
+            format!(
+                "creating step summary file {}",
+                self.step_summary_file.display()
+            )
+        })?;
+        // Event file starts as empty JSON object — overwritten by write_event_file()
+        std::fs::write(&self.event_file, "{}")
+            .with_context(|| format!("creating event file {}", self.event_file.display()))?;
+
+        Ok(())
     }
 
     pub fn workspace_dir(&self) -> &Path {
@@ -178,28 +199,24 @@ impl Workspace {
     }
 
     pub fn cleanup(&self) -> Result<()> {
-        if self.workspace_dir.exists() {
-            // Remove the runner's work directory (parent of parent of workspace)
-            let runner_work = self
-                .workspace_dir
-                .parent()
-                .and_then(|p| p.parent())
-                .context("workspace has no grandparent")?;
-            std::fs::remove_dir_all(runner_work)
-                .with_context(|| format!("removing workspace {}", runner_work.display()))?;
-        }
+        let work = remove_job_dir(&self.job_root);
+        let temp = remove_job_dir(&self.runner_temp);
+        work.and(temp)
+    }
+}
 
-        if self.runner_temp.exists()
-            && let Err(e) = std::fs::remove_dir_all(&self.runner_temp)
-        {
-            warn!(
-                path = %self.runner_temp.display(),
-                error = %e,
-                "failed to clean up runner temp directory"
-            );
-        }
+fn remove_job_dir(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.with_context(|| format!("removing job directory {}", path.display())),
+    }
+}
 
-        Ok(())
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Err(e) = self.cleanup() {
+            warn!(error = %e, "workspace cleanup failed");
+        }
     }
 }
 

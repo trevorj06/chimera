@@ -263,8 +263,23 @@ const CREDENTIAL_FILES: [&str; 3] = [RUNNER_INFO_FILE, OAUTH_FILE, RSA_PARAMS_FI
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
+/// Runner names are single directory components in both control and job paths.
+pub(crate) fn checked_runner_dir(base: &Path, name: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !name.is_empty() && !name.contains(['/', '\0']) && !matches!(name, "." | ".."),
+        "invalid runner name"
+    );
+    let path = base.join(name);
+    match path.symlink_metadata() {
+        Ok(meta) => anyhow::ensure!(meta.is_dir(), "expected a real runner directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(path)
+}
+
 pub fn load_runner_credentials(runners_dir: &Path, name: &str) -> Result<RunnerCredentials> {
-    let dir = runners_dir.join(name);
+    let dir = checked_runner_dir(runners_dir, name)?;
     // Hardening only: older installs loaded fine without it, so a failure (e.g. files owned
     // by another user) must not stop the runner.
     if let Err(e) = restrict_credentials_permissions(&dir) {
@@ -287,7 +302,7 @@ pub fn save_runner_credentials(
     name: &str,
     creds: &RunnerCredentials,
 ) -> Result<()> {
-    let dir = runners_dir.join(name);
+    let dir = checked_runner_dir(runners_dir, name)?;
     create_private_dir(&dir)?;
     // An existing directory keeps its mode, and older versions created it with the umask default.
     restrict_to_owner(&dir, PRIVATE_DIR_MODE)?;

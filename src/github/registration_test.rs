@@ -121,3 +121,16 @@ async fn unregister_removes_files() {
     let updated_config = load_config(&root.join("config.toml")).unwrap();
     assert_eq!(updated_config.runners, vec!["other-runner"]);
 }
+
+#[tokio::test]
+async fn unregister_rejects_redirected_or_ambiguous_names() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let runner = root.join("runners").join("valid");
+    std::fs::create_dir_all(&runner).unwrap();
+    std::os::unix::fs::symlink(&runner, root.join("runners/alias")).unwrap();
+    for name in ["", ".", "valid/", "alias"] {
+        assert!(unregister(name, root).await.is_err());
+        assert!(runner.is_dir());
+    }
+}

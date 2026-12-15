@@ -24,7 +24,7 @@ fn creates_all_directories() {
 
     // Verify workspace path structure
     let ws_str = ws.workspace_dir().to_string_lossy();
-    assert!(ws_str.contains("runner-0/repo/repo"));
+    assert!(ws_str.ends_with("/repo/repo"));
 }
 
 #[test]
@@ -115,4 +115,66 @@ fn clear_sub_step_files_keeps_only_the_summary() {
         std::fs::read_to_string(ws.step_summary_file()).unwrap(),
         "# Summary\n"
     );
+}
+
+#[test]
+fn dropping_one_job_keeps_the_next_workspace_and_shared_tools() {
+    let (tmp, first) = make_workspace();
+    let second = Workspace::create(
+        &tmp.path().join("work"),
+        &tmp.path().join("tmp"),
+        first.tool_cache(),
+        "runner-0",
+        "owner/repo",
+    )
+    .unwrap();
+    let work = first.workspace_dir().to_owned();
+    let temp = first.runner_temp().to_owned();
+    assert_ne!(work, second.workspace_dir());
+    assert_ne!(temp, second.runner_temp());
+    std::fs::write(first.tool_cache().join("tool"), "cached").unwrap();
+    drop(first);
+    assert!(!work.exists());
+    assert!(!temp.exists());
+    assert!(second.workspace_dir().is_dir());
+    assert!(second.runner_temp().is_dir());
+    assert!(second.tool_cache().join("tool").is_file());
+}
+
+#[test]
+fn failed_initialization_reclaims_both_job_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let temp = dir.path().join("temp");
+    let tools = dir.path().join("file");
+    std::fs::write(&tools, "existing").unwrap();
+    assert!(Workspace::create(&work, &temp, &tools, "runner", "a/b").is_err());
+    for root in [work, temp] {
+        assert_eq!(std::fs::read_dir(root.join("runner")).unwrap().count(), 0);
+    }
+    assert!(tools.is_file());
+}
+
+#[test]
+fn reject_ambiguous_or_redirected_runner_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let work = base.join("work");
+    let other = base.join("other");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, work.join("redirect")).unwrap();
+    for name in ["", ".", "..", "one/two", "/absolute", "redirect"] {
+        assert!(
+            Workspace::create(
+                &work,
+                &base.join("tmp"),
+                &base.join("tools"),
+                name,
+                "org/project"
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
 }

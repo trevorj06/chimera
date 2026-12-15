@@ -198,6 +198,7 @@ pub async fn register(
     labels: &[String],
     root: &Path,
 ) -> Result<()> {
+    crate::config::checked_runner_dir(&root.join("runners"), name)?;
     let target = GitHubTarget::parse(url)?;
     let client = reqwest::Client::builder()
         .user_agent(format!("chimera/{RUNNER_VERSION}"))
@@ -268,7 +269,7 @@ pub async fn register(
 
 pub async fn unregister(name: &str, root: &Path) -> Result<()> {
     let runners_dir = root.join("runners");
-    let runner_dir = runners_dir.join(name);
+    let runner_dir = crate::config::checked_runner_dir(&runners_dir, name)?;
 
     if !runner_dir.exists() {
         bail!("runner '{}' not found at {}", name, runner_dir.display());
