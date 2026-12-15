@@ -503,6 +503,25 @@ async fn env_context_in_expressions() {
     assert_eq!(conclusion, JobConclusion::Succeeded);
 }
 
+#[tokio::test]
+async fn step_condition_sees_env_set_by_an_earlier_step() {
+    let env = TestEnv::setup().await;
+    let manifest = manifest_with_steps(
+        vec![
+            script_step("s1", r#"echo "FLAG=yes" >> "$GITHUB_ENV""#),
+            script_step_if(
+                "s2",
+                r#"echo "RAN=1" >> "$GITHUB_ENV""#,
+                "env.FLAG == 'yes'",
+            ),
+            script_step("s3", r#"test "$RAN" = 1 || exit 1"#),
+        ],
+        &env.mock_server.uri(),
+    );
+    let (conclusion, _) = env.run(&manifest).await.unwrap();
+    assert_eq!(conclusion, JobConclusion::Succeeded);
+}
+
 // ─── Nested / compound expressions ───────────────────────────────────
 
 #[tokio::test]

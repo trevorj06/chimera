@@ -593,6 +593,17 @@ async fn kill_process_group(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+/// The `env` context a step's expressions see: the runner's environment, then
+/// the job's `env:` and everything earlier steps wrote to `GITHUB_ENV`.
+fn expression_env(
+    base_env: &HashMap<String, String>,
+    job_state: &JobState,
+) -> HashMap<String, String> {
+    let mut env = base_env.clone();
+    env.extend(job_state.env.clone());
+    env
+}
+
 /// The step with its `env:` and, for an action, its `with:` evaluated. Like the
 /// official runner, each is evaluated exactly once, when the step starts; from
 /// then on both are read verbatim, so a `${{ }}` that an evaluated value merely
@@ -604,8 +615,7 @@ pub fn evaluate_step(
     base_env: &HashMap<String, String>,
 ) -> Result<Step> {
     let mut evaluated = step.clone();
-    let mut outer_env = base_env.clone();
-    outer_env.extend(job_state.env.clone());
+    let outer_env = expression_env(base_env, job_state);
     let env_ctx = ExprContext::new(&outer_env, job_state, false, false);
     evaluated.environment = step
         .environment
@@ -867,7 +877,9 @@ pub async fn run_all_steps(
                 .context("pre step tracker not found")?;
 
             update_job_status(&mut job_state.context_data, job_failed, job_cancelled);
-            let condition_ctx = ExprContext::new(base_env, &job_state, job_failed, job_cancelled);
+            let condition_env = expression_env(base_env, &job_state);
+            let condition_ctx =
+                ExprContext::new(&condition_env, &job_state, job_failed, job_cancelled);
             trackers[tracker_idx].resolve_name(&condition_ctx);
             let (pre_step, should_run) = plan_step(pre_step, &condition_ctx);
             let pre_step = &pre_step;
@@ -1009,7 +1021,8 @@ pub async fn run_all_steps(
         // Check condition before starting the step — skipped steps get no
         // logs and are reported as completed immediately.
         update_job_status(&mut job_state.context_data, job_failed, job_cancelled);
-        let condition_ctx = ExprContext::new(base_env, &job_state, job_failed, job_cancelled);
+        let condition_env = expression_env(base_env, &job_state);
+        let condition_ctx = ExprContext::new(&condition_env, &job_state, job_failed, job_cancelled);
         trackers[idx].resolve_name(&condition_ctx);
         let (step, should_run) = plan_step(step, &condition_ctx);
         let step = &step;
@@ -1220,7 +1233,9 @@ pub async fn run_all_steps(
                 .context("post step tracker not found")?;
 
             update_job_status(&mut job_state.context_data, job_failed, job_cancelled);
-            let condition_ctx = ExprContext::new(base_env, &job_state, job_failed, job_cancelled);
+            let condition_env = expression_env(base_env, &job_state);
+            let condition_ctx =
+                ExprContext::new(&condition_env, &job_state, job_failed, job_cancelled);
             trackers[tracker_idx].resolve_name(&condition_ctx);
             let (post_step, should_run) = plan_step(post_step, &condition_ctx);
             let post_step = &post_step;
@@ -1392,9 +1407,10 @@ fn survives_cancel(
 ) -> bool {
     let mut cancelled_context = job_state.context_data.clone();
     update_job_status(&mut cancelled_context, job_failed, true);
+    let env = expression_env(base_env, job_state);
     let ctx = ExprContext {
         context_data: &cancelled_context,
-        ..ExprContext::new(base_env, job_state, job_failed, true)
+        ..ExprContext::new(&env, job_state, job_failed, true)
     };
     super::expression::evaluate_condition(step.condition.as_deref(), &ctx).unwrap_or(false)
 }
