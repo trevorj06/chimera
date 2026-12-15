@@ -244,3 +244,140 @@ async fn discard_abandoned_removes_partial_upload_file() {
 
     assert_eq!(std::fs::read_dir(&uploads_dir).unwrap().count(), 0);
 }
+
+#[test]
+fn reject_malformed_or_overflowing_ranges() {
+    for range in [
+        "bytes 9-7/*",
+        "bytes 0-2/2",
+        "bytes 1-3",
+        "bytes 0-1/*/2",
+        "bytes 0-18446744073709551615/*",
+    ] {
+        assert!(parse_content_range(range).is_err(), "{range}");
+    }
+}
+
+#[tokio::test]
+async fn independent_streams_and_ordered_commit() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let slow = reserve_for(&tracker, "slow").await;
+    let fast = reserve_for(&tracker, "fast").await;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Bytes>();
+    let stream = futures::stream::once(rx);
+    let write = tracker.write_body(slow, &scope, 0, 3, Body::from_stream(stream));
+    tokio::pin!(write);
+    assert!(futures::poll!(&mut write).is_pending());
+    let commit = tracker.commit(slow, &scope, 3);
+    tokio::pin!(commit);
+    assert!(futures::poll!(&mut commit).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tracker.write_chunk(fast, &scope, 2, b"cd").await.unwrap();
+        tracker.write_chunk(fast, &scope, 0, b"ab").await.unwrap();
+        let result = tracker.commit(fast, &scope, 4).await.unwrap();
+        assert_eq!(std::fs::read(result.4).unwrap(), b"abcd");
+    })
+    .await
+    .unwrap();
+    tx.send(Bytes::from_static(b"end")).unwrap();
+    write.await.unwrap();
+    let result = commit.await.unwrap();
+    assert_eq!(std::fs::read(result.4).unwrap(), b"end");
+}
+
+#[tokio::test]
+async fn failed_retry_and_sparse_files_cannot_commit() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "one").await;
+    tracker.write_chunk(id, &scope, 2, b"cd").await.unwrap();
+    assert!(tracker.commit(id, &scope, 4).await.is_err());
+    let id = reserve_for(&tracker, "two").await;
+    tracker.write_chunk(id, &scope, 0, b"abcd").await.unwrap();
+    assert!(tracker.write_chunk(id, &scope, 1, b"xy").await.is_err());
+    assert!(
+        tracker
+            .write_body(id, &scope, 0, 4, Body::from("xyz"))
+            .await
+            .is_err()
+    );
+    assert!(tracker.commit(id, &scope, 4).await.is_err());
+}
+
+#[tokio::test]
+async fn cancellation_releases_writer_and_abandonment_returns_quota() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = UploadTracker::with_limit(tmp.path().to_owned(), 4);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "old").await;
+    let next = reserve_for(&tracker, "new").await;
+    tracker.write_chunk(id, &scope, 0, b"abcd").await.unwrap();
+    {
+        let body = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
+        let retry = tracker.write_body(id, &scope, 0, 4, body);
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+    }
+    assert!(tracker.write_chunk(next, &scope, 0, b"x").await.is_err());
+    assert_eq!(tracker.discard_abandoned(|t| t == "new").await, 1);
+    tracker.write_chunk(next, &scope, 0, b"good").await.unwrap();
+    tracker.commit(next, &scope, 4).await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_stream_releases_its_slot_without_another_frame() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "old").await;
+    let body = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
+    let write = tracker.write_body(id, &scope, 0, 5, body);
+    tokio::pin!(write);
+    assert!(futures::poll!(&mut write).is_pending());
+    assert_eq!(tracker.discard_abandoned(|_| false).await, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(tracker.streams.available_permits(), ACTIVE_STREAMS);
+}
+
+#[tokio::test]
+async fn cancelled_retry_requires_a_complete_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let tracker = make_tracker(&tmp);
+    let scope = main_scope();
+    let id = reserve_for(&tracker, "active").await;
+    let len = BUFFER_SIZE * 2;
+    tracker
+        .write_chunk(id, &scope, 0, &vec![1; len])
+        .await
+        .unwrap();
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = futures::stream::once(async {
+            Ok::<_, std::io::Error>(Bytes::from(vec![2; BUFFER_SIZE]))
+        })
+        .chain(futures::stream::once(async move {
+            tx.send(()).unwrap();
+            std::future::pending().await
+        }));
+        let write = tracker.write_body(id, &scope, 0, len as u64, Body::from_stream(stream));
+        tokio::select! {
+            _ = write => panic!("unexpected completion"),
+            _ = rx => {}
+        }
+    }
+    let replacement = vec![3; len];
+    tracker
+        .write_chunk(id, &scope, 0, &replacement)
+        .await
+        .unwrap();
+    let result = tracker.commit(id, &scope, len as u64).await.unwrap();
+    assert_eq!(std::fs::read(result.4).unwrap(), replacement);
+}

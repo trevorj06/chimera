@@ -30,7 +30,7 @@ impl CacheStats {
 pub struct CacheManager {
     store: BlobStore,
     entries: RwLock<EntryIndex>,
-    uploads: UploadTracker,
+    pub(super) uploads: UploadTracker,
     max_bytes: u64,
     pub stats: CacheStats,
     entries_dir: PathBuf,
@@ -53,7 +53,7 @@ impl CacheManager {
             .with_context(|| format!("creating tmp dir {}", tmp_dir.display()))?;
 
         let store = BlobStore::new(data_dir, tmp_dir.clone());
-        let uploads = UploadTracker::new(tmp_dir);
+        let uploads = UploadTracker::with_limit(tmp_dir, max_bytes);
 
         // Clean stale uploads from previous crash
         UploadTracker::cleanup_stale_files(store.tmp_dir());
@@ -174,14 +174,13 @@ impl CacheManager {
         scope: &CacheScope,
         expected_size: u64,
     ) -> Result<()> {
-        let (key, version, scope_repo, scope_ref, tmp_path, size) =
-            self.uploads.commit(id, scope, expected_size).await?;
-
-        let hash = self
-            .store
-            .store_from_file(&tmp_path)
-            .await
-            .context("storing blob")?;
+        let (key, version, hash) = self
+            .uploads
+            .publish(id, scope, expected_size, &self.store)
+            .await?;
+        let size = expected_size;
+        let scope_repo = scope.repo.clone();
+        let scope_ref = scope.git_ref.clone();
 
         // Incref before persist: if we crash after persist but before incref, the
         // on-disk entry would reference a blob with refcount 0 (orphan cleanup

@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
+    #[error("temporary cache upload limit exceeded")]
+    UploadLimit,
     #[error("upload session {0} not found")]
     UploadNotFound(u64),
 
