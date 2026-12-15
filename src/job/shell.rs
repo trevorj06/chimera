@@ -41,6 +41,39 @@ impl Shell {
         Ok(resolved)
     }
 
+    /// Resolve only the built-in Python shell, after the host step has applied
+    /// PATH additions. Container and custom command templates stay literal.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn mac_host(
+        mut self,
+        env: &std::collections::HashMap<String, String>,
+        cwd: &std::path::Path,
+    ) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if self.extension != ".py" {
+            return Ok(self);
+        }
+        let path = env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        for name in ["python", "python3"] {
+            for dir in std::env::split_paths(&path) {
+                let file = cwd.join(dir).join(name);
+                if file
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                {
+                    self.argv_template[0] = name.into();
+                    return Ok(self);
+                }
+            }
+        }
+        bail!("shell 'python' requires python or python3 on the macOS step PATH")
+    }
+
     fn builtin(template: &str, extension: &'static str) -> Self {
         Self {
             argv_template: template.split_whitespace().map(String::from).collect(),
