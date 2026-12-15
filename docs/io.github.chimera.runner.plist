@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.chimera.runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/REPLACE/chimera</string>
+		<string>start</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/REPLACE</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ExitTimeOut</key>
+	<integer>420</integer>
+	<key>StandardOutPath</key>
+	<string>/REPLACE/stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/REPLACE/stderr.log</string>
+</dict>
+</plist>

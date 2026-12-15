@@ -96,6 +96,56 @@ Chimera-only features:
 - Automatic cleanup of old workspaces, containers and orphaned processes
 - Configurable LRU cache (default 10GB)
 
+## Running as a macOS LaunchAgent
+
+Register a runner first. Use a dedicated, non-admin account and trusted workflows.
+A LaunchAgent runs with that user's permissions during a graphical login session.
+It won't start at boot before login. Stop any foreground daemon using the same root.
+
+From the source checkout, install the example for the default root. Use an absolute
+path to a stable Chimera binary. The agent does not load your shell profile.
+
+```bash
+(
+  set -eu
+  umask 077
+  label=io.github.chimera.runner
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  binary="$(command -v chimera)"
+  case "$binary" in /*) ;; *) exit 1 ;; esac
+  test -x "$binary"
+  test -f "$HOME/.chimera/config.toml"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/chimera"
+  target="$plist"
+  plist="$(mktemp "$HOME/Library/LaunchAgents/.$label.XXXXXX")"
+  trap 'rm -f "$plist"' EXIT
+  cat "docs/$label.plist" > "$plist"
+  plutil -replace ProgramArguments.0 -string "$binary" "$plist"
+  plutil -replace WorkingDirectory -string "$HOME/.chimera" "$plist"
+  plutil -replace StandardOutPath -string "$HOME/Library/Logs/chimera/stdout.log" "$plist"
+  plutil -replace StandardErrorPath -string "$HOME/Library/Logs/chimera/stderr.log" "$plist"
+  plutil -lint "$plist"
+  # Publish only a complete file, without replacing an installed agent.
+  ln "$plist" "$target"
+  launchctl bootstrap "gui/$(id -u)" "$target"
+)
+```
+
+Check the service and runner phases with `launchctl print "gui/$(id -u)/io.github.chimera.runner"`
+and `chimera status`. Run a host job with `uname -m` and, for Apple builds,
+`xcrun --find xcodebuild`. Add any required tool directories to the plist's PATH.
+Keep credentials out of the plist and arrange log rotation. If you increase
+`shutdown_timeout_secs`, set ExitTimeOut above that value plus 60 seconds.
+
+To drain and restart, use `launchctl kill SIGHUP "gui/$(id -u)/io.github.chimera.runner"`.
+KeepAlive restarts the daemon after it exits. To uninstall without removing registration,
+wait for jobs to finish, then run the following commands.
+
+```bash
+launchctl bootout "gui/$(id -u)/io.github.chimera.runner" &&
+  rm "$HOME/Library/LaunchAgents/io.github.chimera.runner.plist"
+```
+
 ## Running as a systemd service
 
 Create the unit file:
