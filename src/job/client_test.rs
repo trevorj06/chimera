@@ -56,7 +56,7 @@ async fn acquire_job_correct_body_and_response() {
         .and(path("/acquirejob"))
         .and(body_json(serde_json::json!({
             "jobMessageId": "req-123",
-            "runnerOS": "Linux",
+            "runnerOS": if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(manifest_value))
         .expect(1)
