@@ -48,7 +48,16 @@ chimera start
 
 Jobs with `container:` run inside Docker. Jobs without it run on the host. Services always run as containers on a shared bridge network. Logs stream live to the GitHub UI.
 
-All state and data is stored in `~/.chimera` by default.
+By default all files live under `~/.chimera`. To place large files on a separate
+disk, set `data_root = "/Volumes/Build SSD/chimera"` above the first table in
+`config.toml`. Use an existing absolute directory dedicated to this daemon.
+Workspaces, temporary files, cached actions, tools, Node runtimes and the
+Actions cache move there on the next start. Existing files are not migrated.
+Configuration, registration credentials, PID and status stay under `--root`.
+
+An unavailable or already locked data directory prevents startup. Chimera checks the directory's
+device and inode before job setup. Stop the daemon before unmounting a volume
+and restart it after remounting. These checks cannot protect in-flight writes.
 
 ## CLI
 

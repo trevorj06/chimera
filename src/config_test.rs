@@ -330,3 +330,74 @@ fn loading_credentials_restricts_legacy_permissions() {
         assert_eq!(mode_of(&dir.join(file)), 0o600, "{file}");
     }
 }
+
+#[test]
+fn data_root_moves_only_bulk_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("control");
+    let data = dir.path().join("Build SSD");
+    std::fs::create_dir(&data).unwrap();
+    let config = ChimeraConfig {
+        data_root: Some(data.clone()),
+        ..Default::default()
+    };
+    let paths = ChimeraPaths::new(root.clone());
+    assert_eq!(paths.work_dir(), root.join("work"));
+    save_config(&paths.config_file(), &config).unwrap();
+    let loaded = load_config(&paths.config_file()).unwrap();
+    let paths = paths.with_data_root(&loaded.data_root.unwrap()).unwrap();
+    for path in [
+        paths.work_dir(),
+        paths.tmp_dir(),
+        paths.actions_dir(),
+        paths.tool_cache_dir(),
+        paths.externals_dir(),
+        paths.cache_entries_dir(),
+        paths.cache_data_dir(),
+        paths.cache_tmp_dir(),
+    ] {
+        assert!(path.starts_with(&data));
+    }
+    for path in [
+        paths.config_file(),
+        paths.runner_dir("one"),
+        paths.pid_file(),
+        paths.state_file(),
+    ] {
+        assert!(path.starts_with(&root));
+    }
+}
+
+#[test]
+fn data_root_must_exist_and_retain_its_identity() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("disk");
+    let paths = ChimeraPaths::new(dir.path().join("control"));
+    assert!(paths.clone().with_data_root(Path::new(".")).is_err());
+    assert!(paths.clone().with_data_root(&data).is_err());
+    assert!(!data.exists());
+    std::fs::create_dir(&data).unwrap();
+    let paths = paths.with_data_root(&data).unwrap();
+    paths.check_storage().unwrap();
+    std::fs::rename(&data, dir.path().join("moved")).unwrap();
+    assert!(paths.check_storage().is_err());
+    std::fs::create_dir(&data).unwrap();
+    assert!(paths.check_storage().is_err());
+}
+
+#[test]
+fn data_lock_excludes_other_control_roots_and_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    let first = ChimeraPaths::new(data);
+    let second = ChimeraPaths::new(tmp.path().join("other"))
+        .with_data_root(&alias)
+        .unwrap();
+    let lock = first.lock_data_root().unwrap();
+    assert!(second.lock_data_root().is_err());
+    drop(lock);
+    second.lock_data_root().unwrap();
+}

@@ -12,6 +12,9 @@ use crate::cache::config::CacheConfig;
 
 #[derive(Debug, Deserialize, Serialize, Default)]
 pub struct ChimeraConfig {
+    /// Existing directory for bulk job data. Credentials stay under the configuration root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_root: Option<PathBuf>,
     #[serde(default)]
     pub daemon: DaemonConfig,
     #[serde(default)]
@@ -97,11 +100,68 @@ pub struct RunnerCredentials {
 #[derive(Debug, Clone)]
 pub struct ChimeraPaths {
     pub root: PathBuf,
+    storage: Option<Storage>,
+}
+
+#[derive(Debug, Clone)]
+struct Storage {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
 }
 
 impl ChimeraPaths {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            storage: None,
+        }
+    }
+
+    pub fn with_data_root(mut self, path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(path.is_absolute(), "data_root must be an absolute path");
+        let meta = path
+            .metadata()
+            .with_context(|| format!("opening data_root {}", path.display()))?;
+        anyhow::ensure!(meta.is_dir(), "data_root must be a directory");
+        self.storage = Some(Storage {
+            path: path.to_owned(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        });
+        Ok(self)
+    }
+
+    pub fn check_storage(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(storage) = &self.storage {
+            let meta = storage
+                .path
+                .metadata()
+                .with_context(|| format!("checking data_root {}", storage.path.display()))?;
+            anyhow::ensure!(
+                meta.dev() == storage.device && meta.ino() == storage.inode,
+                "data_root changed since startup: {}",
+                storage.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Lock the directory inode itself. A PID file under the control root
+    /// cannot protect a shared cache from another daemon's startup cleanup.
+    pub(crate) fn lock_data_root(&self) -> Result<std::fs::File> {
+        self.check_storage()?;
+        let dir = std::fs::File::open(self.data_root()).context("opening runner data directory")?;
+        dir.try_lock()
+            .context("locking runner data directory for exclusive use")?;
+        self.check_storage()?;
+        Ok(dir)
+    }
+
+    fn data_root(&self) -> &Path {
+        self.storage.as_ref().map_or(&self.root, |s| &s.path)
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -117,23 +177,23 @@ impl ChimeraPaths {
     }
 
     pub fn work_dir(&self) -> PathBuf {
-        self.root.join("work")
+        self.data_root().join("work")
     }
 
     pub fn tmp_dir(&self) -> PathBuf {
-        self.root.join("tmp")
+        self.data_root().join("tmp")
     }
 
     pub fn tool_cache_dir(&self) -> PathBuf {
-        self.root.join("tool-cache")
+        self.data_root().join("tool-cache")
     }
 
     pub fn actions_dir(&self) -> PathBuf {
-        self.root.join("actions")
+        self.data_root().join("actions")
     }
 
     pub fn externals_dir(&self) -> PathBuf {
-        self.root.join("externals")
+        self.data_root().join("externals")
     }
 
     pub fn pid_file(&self) -> PathBuf {
@@ -145,7 +205,7 @@ impl ChimeraPaths {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        self.data_root().join("cache")
     }
 
     pub fn cache_entries_dir(&self) -> PathBuf {

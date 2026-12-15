@@ -350,13 +350,21 @@ impl Daemon {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _pid_lock = PidLock::acquire(&self.paths.pid_file()).context("acquiring PID lock")?;
 
+        let paths = if let Some(dir) = &self.config.data_root {
+            self.paths.with_data_root(dir)?
+        } else {
+            self.paths
+        };
+
+        let _storage_lock = paths.lock_data_root()?;
+
         // Start cache server if configured
         let cache_config = self.config.cache.clone();
         let cache_manager = Arc::new(
             CacheManager::new(
-                self.paths.cache_entries_dir(),
-                self.paths.cache_data_dir(),
-                self.paths.cache_tmp_dir(),
+                paths.cache_entries_dir(),
+                paths.cache_data_dir(),
+                paths.cache_tmp_dir(),
                 cache_config.max_gb * 1024 * 1024 * 1024,
             )
             .await
@@ -380,7 +388,7 @@ impl Daemon {
         let stop_jobs = CancellationToken::new();
 
         for name in &self.config.runners {
-            let creds = match load_runner_credentials(&self.paths.runners_dir(), name) {
+            let creds = match load_runner_credentials(&paths.runners_dir(), name) {
                 Ok(c) => c,
                 Err(e) => {
                     error!(runner = %name, error = %e, "failed to load credentials, skipping");
@@ -389,7 +397,7 @@ impl Daemon {
                 }
             };
 
-            let paths = self.paths.clone();
+            let paths = paths.clone();
             let state_ref = Arc::clone(&state);
             let runner_name = name.clone();
             let cache_scopes = Arc::clone(&cache_scopes);
@@ -429,7 +437,7 @@ impl Daemon {
         // Runs until the runners are drained, which can take hours on a restart,
         // so `chimera status` keeps showing which jobs are still being waited on.
         let state_writer = Arc::clone(&state);
-        let state_path = self.paths.state_file();
+        let state_path = paths.state_file();
         let writer_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -442,7 +450,7 @@ impl Daemon {
 
         // Write initial state immediately
         let snapshot = state.snapshot().await;
-        if let Err(e) = write_state_file(&self.paths.state_file(), &snapshot) {
+        if let Err(e) = write_state_file(&paths.state_file(), &snapshot) {
             warn!(error = %e, "failed to write initial state file");
         }
 
@@ -484,7 +492,7 @@ impl Daemon {
         let _ = writer_handle.await;
 
         // Clean up state file
-        let _ = std::fs::remove_file(self.paths.state_file());
+        let _ = std::fs::remove_file(paths.state_file());
 
         if *signals.borrow() == Some(Shutdown::Restart) {
             info!("daemon shut down for a restart, the service manager starts it again");
