@@ -117,28 +117,88 @@ fn clear_sub_step_files_keeps_only_the_summary() {
     );
 }
 
-#[test]
-fn dropping_one_job_keeps_the_next_workspace_and_shared_tools() {
-    let (tmp, first) = make_workspace();
-    let second = Workspace::create(
+fn next_job(tmp: &tempfile::TempDir, tool_cache: &Path) -> Workspace {
+    Workspace::create(
         &tmp.path().join("work"),
         &tmp.path().join("tmp"),
-        first.tool_cache(),
+        tool_cache,
         "runner-0",
         "owner/repo",
     )
-    .unwrap();
-    let work = first.workspace_dir().to_owned();
-    let temp = first.runner_temp().to_owned();
-    assert_ne!(work, second.workspace_dir());
-    assert_ne!(temp, second.runner_temp());
-    std::fs::write(first.tool_cache().join("tool"), "cached").unwrap();
+    .unwrap()
+}
+
+#[test]
+fn jobs_for_the_same_repository_reuse_the_same_paths() {
+    let (tmp, first) = make_workspace();
+    let (work, temp) = (
+        first.workspace_dir().to_owned(),
+        first.runner_temp().to_owned(),
+    );
     drop(first);
-    assert!(!work.exists());
-    assert!(!temp.exists());
-    assert!(second.workspace_dir().is_dir());
+
+    let second = next_job(&tmp, &tmp.path().join("tool-cache"));
+
+    assert_eq!(second.workspace_dir(), work);
+    assert_eq!(second.runner_temp(), temp);
+    assert!(work.ends_with("work/runner-0/repo/repo"));
+}
+
+#[test]
+fn a_late_cleanup_keeps_the_next_workspace_and_shared_tools() {
+    let (tmp, first) = make_workspace();
+    std::fs::write(first.tool_cache().join("tool"), "cached").unwrap();
+    let second = next_job(&tmp, first.tool_cache());
+    std::fs::write(second.workspace_dir().join("file"), "new").unwrap();
+
+    drop(first);
+
+    assert!(second.workspace_dir().join("file").is_file());
     assert!(second.runner_temp().is_dir());
     assert!(second.tool_cache().join("tool").is_file());
+}
+
+#[test]
+fn leftovers_from_an_unclean_job_are_moved_out_of_the_new_workspace() {
+    let (tmp, first) = make_workspace();
+    let leftover_work = first.workspace_dir().join("stale");
+    let leftover_temp = first.runner_temp().join("stale");
+    std::fs::write(&leftover_work, "old").unwrap();
+    std::fs::write(&leftover_temp, "old").unwrap();
+    // A crashed daemon never runs the cleanup.
+    std::mem::forget(first);
+
+    let second = next_job(&tmp, &tmp.path().join("tool-cache"));
+
+    assert!(!leftover_work.exists());
+    assert!(!leftover_temp.exists());
+    assert_eq!(
+        std::fs::read_dir(second.workspace_dir()).unwrap().count(),
+        0
+    );
+    let runner_dir = tmp.path().join("work/runner-0");
+    let names: Vec<_> = std::fs::read_dir(runner_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["repo"]);
+}
+
+#[test]
+fn a_leftover_symlink_is_replaced_without_touching_its_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "x").unwrap();
+    std::fs::create_dir_all(tmp.path().join("work/runner-0")).unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.path().join("work/runner-0/repo")).unwrap();
+
+    let ws = next_job(&tmp, &tmp.path().join("tool-cache"));
+
+    assert!(outside.join("keep").is_file());
+    let job_root = tmp.path().join("work/runner-0/repo");
+    assert!(job_root.symlink_metadata().unwrap().is_dir());
+    assert!(ws.workspace_dir().starts_with(&job_root));
 }
 
 #[test]

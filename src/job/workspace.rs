@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 pub struct Workspace {
-    job_root: PathBuf,
+    /// Directories this lease created, with the identity they had then. A late
+    /// cleanup must never remove a later lease's directories at the same path.
+    owned_roots: Vec<(PathBuf, DirIdentity)>,
     workspace_dir: PathBuf,
     runner_temp: PathBuf,
     tool_cache: PathBuf,
@@ -29,10 +31,6 @@ impl Workspace {
             let runner = crate::config::checked_runner_dir(base, runner_name)?;
             std::fs::create_dir_all(&runner)?;
         }
-        // Each lease owns its directories even if a previous job did not exit cleanly.
-        let id = uuid::Uuid::new_v4().to_string();
-        let job_root = work_dir.join(runner_name).join(&id);
-        let runner_temp = tmp_dir.join(runner_name).join(&id);
         let repo_short = repo_full_name
             .split('/')
             .next_back()
@@ -41,7 +39,16 @@ impl Workspace {
             !repo_short.is_empty() && repo_short != "." && repo_short != "..",
             "invalid repository name"
         );
-        let workspace_dir = job_root.join(repo_short).join(repo_short);
+        // Stable paths per runner and repository, like the official runner's
+        // _work/{repo}/{repo}: build tools such as SwiftPM record absolute paths,
+        // so a restored build cache is only reusable at the same location.
+        let job_root = work_dir.join(runner_name).join(repo_short);
+        let runner_temp = tmp_dir.join(runner_name).join(repo_short);
+        let owned_roots = [&job_root, &runner_temp]
+            .into_iter()
+            .map(|root| claim_fresh_dir(root).map(|identity| (root.clone(), identity)))
+            .collect::<Result<Vec<_>>>()?;
+        let workspace_dir = job_root.join(repo_short);
         let tool_cache = tool_cache_dir.to_path_buf();
 
         // Files live one level above workspace
@@ -54,7 +61,7 @@ impl Workspace {
         let event_file = parent.join("_event.json");
 
         let ws = Self {
-            job_root,
+            owned_roots,
             workspace_dir,
             runner_temp,
             tool_cache,
@@ -199,14 +206,77 @@ impl Workspace {
     }
 
     pub fn cleanup(&self) -> Result<()> {
-        let work = remove_job_dir(&self.job_root);
-        let temp = remove_job_dir(&self.runner_temp);
-        work.and(temp)
+        let mut result = Ok(());
+        for (root, identity) in &self.owned_roots {
+            if dir_identity(root) != Some(*identity) {
+                continue;
+            }
+            if let Err(e) = remove_job_dir(root) {
+                result = Err(e);
+            }
+        }
+        result
+    }
+}
+
+type DirIdentity = (u64, u64);
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata().ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+const TRASH_PREFIX: &str = ".chimera-trash-";
+
+/// Creates an empty directory at `path` and returns its identity. Whatever a
+/// previous job left there is renamed away first, so a process still writing
+/// into it cannot reach the new job's files, then deleted.
+fn claim_fresh_dir(path: &Path) -> Result<DirIdentity> {
+    let parent = path.parent().context("job directory has no parent")?;
+    empty_trash(parent);
+    match path.symlink_metadata() {
+        Ok(_) => {
+            let trash = parent.join(format!("{TRASH_PREFIX}{}", uuid::Uuid::new_v4()));
+            std::fs::rename(path, &trash).with_context(|| {
+                format!("moving aside leftover job directory {}", path.display())
+            })?;
+            empty_trash(parent);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::create_dir(path)
+        .with_context(|| format!("creating job directory {}", path.display()))?;
+    dir_identity(path).with_context(|| format!("reading job directory {}", path.display()))
+}
+
+/// A leftover that cannot be deleted yet is already out of the way, so a
+/// failure here is only logged and retried at the next job.
+fn empty_trash(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(TRASH_PREFIX)
+        {
+            continue;
+        }
+        if let Err(e) = remove_job_dir(&entry.path()) {
+            warn!(error = %format!("{e:#}"), "could not delete a leftover job directory");
+        }
     }
 }
 
 fn remove_job_dir(path: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(path) {
+    let removed = match path.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => std::fs::remove_file(path),
+        _ => std::fs::remove_dir_all(path),
+    };
+    match removed {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result.with_context(|| format!("removing job directory {}", path.display())),
     }
