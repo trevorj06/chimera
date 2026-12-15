@@ -40,6 +40,12 @@ pub enum Command {
         #[arg(long, value_delimiter = ',')]
         labels: Vec<String>,
 
+        /// Folder for this runner's jobs under the work and temp directories
+        /// (default: the runner name). Give runners that replace each other, such
+        /// as one per VM, the same folder so their job paths stay the same.
+        #[arg(long)]
+        job_folder: Option<String>,
+
         /// Chimera root directory
         #[arg(long, default_value_os_t = default_root())]
         root: PathBuf,
@@ -82,10 +88,19 @@ pub async fn run(cli: Cli) -> Result<()> {
             token,
             name,
             labels,
+            job_folder,
             root,
         } => {
             init_tracing(&DaemonConfig::default());
-            crate::github::registration::register(&url, &token, &name, &labels, &root).await
+            crate::github::registration::register(
+                &url,
+                &token,
+                &name,
+                &labels,
+                job_folder.as_deref(),
+                &root,
+            )
+            .await
         }
 
         Command::Unregister { name, root } => {

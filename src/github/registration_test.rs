@@ -134,3 +134,57 @@ async fn unregister_rejects_redirected_or_ambiguous_names() {
         assert!(runner.is_dir());
     }
 }
+
+fn register_locally(root: &std::path::Path, name: &str, job_folder: Option<&str>) {
+    let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+    let creds = RunnerCredentials {
+        info: RunnerInfo {
+            agent_id: 1,
+            agent_name: name.into(),
+            pool_id: 1,
+            server_url: "https://example.com/".into(),
+            server_url_v2: "https://example.com".into(),
+            git_hub_url: "https://github.com/org/repo".into(),
+            work_folder: "_work".into(),
+            job_folder: job_folder.map(str::to_owned),
+            use_v2_flow: true,
+        },
+        oauth: OAuthCredentials {
+            scheme: "OAuth".into(),
+            client_id: "client".into(),
+            authorization_url: "https://example.com/token".into(),
+        },
+        rsa_params: private_key_to_rsa_params(&key).unwrap(),
+    };
+    crate::config::save_runner_credentials(&root.join("runners"), name, &creds).unwrap();
+    let config_path = root.join("config.toml");
+    let mut config = load_config(&config_path).unwrap_or_default();
+    config.runners.push(name.into());
+    save_config(&config_path, &config).unwrap();
+}
+
+#[test]
+fn a_job_folder_another_runner_uses_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    register_locally(tmp.path(), "vm-1", Some("runner"));
+    register_locally(tmp.path(), "host", None);
+
+    assert!(ensure_job_folder_is_free(tmp.path(), "vm-2", "runner").is_err());
+    assert!(ensure_job_folder_is_free(tmp.path(), "vm-2", "host").is_err());
+}
+
+#[test]
+fn a_free_job_folder_or_the_runner_own_is_accepted() {
+    let tmp = TempDir::new().unwrap();
+    register_locally(tmp.path(), "vm-1", Some("runner"));
+
+    assert!(ensure_job_folder_is_free(tmp.path(), "vm-2", "other").is_ok());
+    assert!(ensure_job_folder_is_free(tmp.path(), "vm-1", "runner").is_ok());
+}
+
+#[test]
+fn any_job_folder_is_free_without_a_config() {
+    let tmp = TempDir::new().unwrap();
+
+    assert!(ensure_job_folder_is_free(tmp.path(), "vm-1", "runner").is_ok());
+}

@@ -196,9 +196,14 @@ pub async fn register(
     token: &str,
     name: &str,
     labels: &[String],
+    job_folder: Option<&str>,
     root: &Path,
 ) -> Result<()> {
     crate::config::checked_runner_dir(&root.join("runners"), name)?;
+    if let Some(folder) = job_folder {
+        crate::config::ensure_single_component(folder)?;
+    }
+    ensure_job_folder_is_free(root, name, job_folder.unwrap_or(name))?;
     let target = GitHubTarget::parse(url)?;
     let client = reqwest::Client::builder()
         .user_agent(format!("chimera/{RUNNER_VERSION}"))
@@ -233,6 +238,7 @@ pub async fn register(
             server_url_v2: result.server_url_v2,
             git_hub_url: target.github_url(),
             work_folder: "_work".into(),
+            job_folder: job_folder.map(str::to_owned),
             use_v2_flow: true,
         },
         oauth: OAuthCredentials {
@@ -264,6 +270,27 @@ pub async fn register(
         runners_dir.join(name).display()
     );
 
+    Ok(())
+}
+
+/// Two runners with one job folder would run concurrent jobs in the same directories.
+fn ensure_job_folder_is_free(root: &Path, name: &str, folder: &str) -> Result<()> {
+    let config_path = root.join("config.toml");
+    if !config_path.exists() {
+        return Ok(());
+    }
+    let config = load_config(&config_path)?;
+    let runners_dir = root.join("runners");
+    for other in config.runners.iter().filter(|other| *other != name) {
+        let other_folder = match crate::config::load_runner_credentials(&runners_dir, other) {
+            Ok(creds) => creds.info.job_folder.unwrap_or_else(|| other.clone()),
+            Err(_) => other.clone(),
+        };
+        anyhow::ensure!(
+            other_folder != folder,
+            "job folder '{folder}' is already used by runner '{other}'"
+        );
+    }
     Ok(())
 }
 

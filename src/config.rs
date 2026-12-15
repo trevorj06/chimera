@@ -58,6 +58,11 @@ pub struct RunnerInfo {
     pub server_url_v2: String,
     pub git_hub_url: String,
     pub work_folder: String,
+    /// The folder under the work and temp directories that this runner's jobs use,
+    /// when it is not the runner's name. Ephemeral runners that each get a new name
+    /// share one so a job's absolute paths, which some build caches key on, repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_folder: Option<String>,
     #[serde(default = "default_true")]
     pub use_v2_flow: bool,
 }
@@ -263,12 +268,17 @@ const CREDENTIAL_FILES: [&str; 3] = [RUNNER_INFO_FILE, OAUTH_FILE, RSA_PARAMS_FI
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
-/// Runner names are single directory components in both control and job paths.
-pub(crate) fn checked_runner_dir(base: &Path, name: &str) -> Result<PathBuf> {
+/// Runner names and job folders are single directory components in control and job paths.
+pub(crate) fn ensure_single_component(name: &str) -> Result<()> {
     anyhow::ensure!(
         !name.is_empty() && !name.contains(['/', '\0']) && !matches!(name, "." | ".."),
-        "invalid runner name"
+        "invalid name '{name}': it must be a single path component"
     );
+    Ok(())
+}
+
+pub(crate) fn checked_runner_dir(base: &Path, name: &str) -> Result<PathBuf> {
+    ensure_single_component(name)?;
     let path = base.join(name);
     match path.symlink_metadata() {
         Ok(meta) => anyhow::ensure!(meta.is_dir(), "expected a real runner directory"),

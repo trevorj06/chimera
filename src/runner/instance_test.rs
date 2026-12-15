@@ -49,6 +49,7 @@ fn make_runner() -> Runner {
                 server_url_v2: "http://unused".into(),
                 git_hub_url: "http://unused".into(),
                 work_folder: "_work".into(),
+                job_folder: None,
                 use_v2_flow: true,
             },
             oauth: crate::config::OAuthCredentials {

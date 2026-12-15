@@ -323,7 +323,11 @@ impl Runner {
             &self.paths.work_dir(),
             &self.paths.tmp_dir(),
             &self.paths.tool_cache_dir(),
-            &self.name,
+            self.credentials
+                .info
+                .job_folder
+                .as_deref()
+                .unwrap_or(&self.name),
             repo,
         )
         .context("creating workspace")?;

@@ -25,6 +25,7 @@ fn make_credentials(key: &RsaPrivateKey) -> RunnerCredentials {
             server_url_v2: "https://broker.actions.githubusercontent.com".into(),
             git_hub_url: "https://github.com/org/repo".into(),
             work_folder: "_work".into(),
+            job_folder: None,
             use_v2_flow: true,
         },
         oauth: OAuthCredentials {
@@ -53,6 +54,33 @@ fn credentials_save_load_roundtrip() {
     // Verify RSA key survives roundtrip through files
     let loaded_key = rsa_params_to_private_key(&loaded.rsa_params).unwrap();
     assert_eq!(key.n(), loaded_key.n());
+}
+
+#[test]
+fn job_folder_survives_the_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let runners_dir = tmp.path().join("runners");
+    let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+    let mut creds = make_credentials(&key);
+    creds.info.job_folder = Some("runner".into());
+
+    save_runner_credentials(&runners_dir, "test-runner", &creds).unwrap();
+    let loaded = load_runner_credentials(&runners_dir, "test-runner").unwrap();
+
+    assert_eq!(loaded.info.job_folder.as_deref(), Some("runner"));
+}
+
+#[test]
+fn runner_info_without_a_job_folder_still_loads() {
+    let json = r#"{
+        "agentId": 1, "agentName": "old", "poolId": 1,
+        "serverUrl": "https://example.com/", "serverUrlV2": "https://example.com",
+        "gitHubUrl": "https://github.com/org/repo", "workFolder": "_work", "useV2Flow": true
+    }"#;
+
+    let info: RunnerInfo = serde_json::from_str(json).unwrap();
+
+    assert_eq!(info.job_folder, None);
 }
 
 #[test]
